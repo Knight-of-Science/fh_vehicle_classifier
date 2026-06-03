@@ -1,0 +1,17 @@
+.codex-plugins
+.agents
+*__pycache__
+
+# don't publish game assets
+game-assets/**
+processed-map-icons/*preview.png
+processed-map-icons/*rgba.png
+
+# don't distribute an excessive number of seat-map .svg and .json
+extracted-seat-maps/**
+
+!extracted-seat-maps/**/
+
+# Keep seat-map files relevant to the example R-1 Hauler
+!extracted-seat-maps/Truck/BPTruckC_R-1_Hauler.svg
+!extracted-seat-maps/Truck/BPTruckC_R-1_Hauler.json

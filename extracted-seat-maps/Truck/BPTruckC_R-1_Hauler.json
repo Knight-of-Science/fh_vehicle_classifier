@@ -1,0 +1,148 @@
+{
+  "target": "BPTruckC",
+  "target_asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckC.uasset",
+  "display_name": "R-1 Hauler",
+  "code_name": "TruckC",
+  "description": "A heavy-duty Colonial truck used to mobilize troops and supplies.",
+  "engine_version": "VER_UE4_24",
+  "center": {
+    "x": 0.0,
+    "y": 0.0,
+    "z": 0.0,
+    "source": "vehicle actor origin"
+  },
+  "assets": [
+    {
+      "path": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckC.uasset",
+      "exports": 59,
+      "seat_templates": 0
+    },
+    {
+      "path": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "exports": 91,
+      "seat_templates": 6
+    },
+    {
+      "path": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Curves\\TruckTurnSpeedCurve.uasset",
+      "exports": 1,
+      "seat_templates": 0
+    },
+    {
+      "path": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\TruckDriveLoopPitchCurve.uasset",
+      "exports": 1,
+      "seat_templates": 0
+    },
+    {
+      "path": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBaseC.uasset",
+      "exports": 53,
+      "seat_templates": 0
+    }
+  ],
+  "errors": [],
+  "seats": [
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "DriverSeat0",
+      "seat_index": 1,
+      "role": "driver",
+      "is_gunner": false,
+      "side": "left",
+      "direction": null,
+      "trigger": "DriverTrigger",
+      "exit": "DriverExit0",
+      "relative_location": {
+        "x": 84.67362213134766,
+        "y": 128.0179443359375,
+        "z": 235.01019287109375
+      },
+      "location_source": "seat_relative_location"
+    },
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "PassengerSeat1",
+      "seat_index": 2,
+      "role": "passenger",
+      "is_gunner": false,
+      "side": "right",
+      "direction": null,
+      "trigger": "PassengerTrigger",
+      "exit": "PassengerExit",
+      "relative_location": {
+        "x": -59.561668395996094,
+        "y": 138.1343994140625,
+        "z": 230.0
+      },
+      "location_source": "seat_relative_location"
+    },
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "PassengerSeat2",
+      "seat_index": 3,
+      "role": "passenger",
+      "is_gunner": false,
+      "side": "left",
+      "direction": null,
+      "trigger": "BackTrigger",
+      "exit": "BackExit",
+      "relative_location": {
+        "x": 81.44447326660156,
+        "y": -49.36285400390625,
+        "z": 229.999755859375
+      },
+      "location_source": "seat_relative_location"
+    },
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "PassengerSeat3",
+      "seat_index": 4,
+      "role": "passenger",
+      "is_gunner": false,
+      "side": "right",
+      "direction": null,
+      "trigger": "BackTrigger",
+      "exit": "BackExit",
+      "relative_location": {
+        "x": -64.86280822753906,
+        "y": -47.12861633300781,
+        "z": 210.0
+      },
+      "location_source": "seat_relative_location"
+    },
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "PassengerSeat4",
+      "seat_index": 5,
+      "role": "passenger",
+      "is_gunner": false,
+      "side": "left",
+      "direction": null,
+      "trigger": "BackTrigger",
+      "exit": "BackExit",
+      "relative_location": {
+        "x": 86.61111450195312,
+        "y": -289.979248046875,
+        "z": 220.0
+      },
+      "location_source": "seat_relative_location"
+    },
+    {
+      "asset": "H:\\FoxholeModding\\fh_vehicle_classifier\\Vehicles\\Truck\\BPTruckBase.uasset",
+      "component": "PassengerSeat5",
+      "seat_index": 6,
+      "role": "passenger",
+      "is_gunner": false,
+      "side": "right",
+      "direction": null,
+      "trigger": "BackTrigger",
+      "exit": "BackExit",
+      "relative_location": {
+        "x": -66.49649047851562,
+        "y": -287.3626708984375,
+        "z": 210.0
+      },
+      "location_source": "seat_relative_location"
+    }
+  ],
+  "json": "H:\\FoxholeModding\\fh_vehicle_classifier\\extracted-seat-maps\\Truck\\BPTruckC_R-1_Hauler.json",
+  "image": "H:\\FoxholeModding\\fh_vehicle_classifier\\extracted-seat-maps\\Truck\\BPTruckC_R-1_Hauler.svg"
+}
