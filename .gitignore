@@ -2,6 +2,9 @@
 .agents
 *__pycache__
 
+# don't publish test files that aren't ready for distribution
+full_input/**
+
 # don't publish game assets
 game-assets/**
 processed-map-icons/*preview.png

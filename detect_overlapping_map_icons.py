@@ -17,6 +17,7 @@ from utils.config import (
     INPUT_PATH,
     LEFT_COL_WIDTH,
     MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT,
+    MARGINAL_BORDER_NOT_TOP_WEIGHT,
     MARGINAL_BORDER_OVER_U_WEIGHT,
     MARGINAL_COVER_WEIGHT,
     MARGINAL_DUPLICATE_WEIGHT,
@@ -29,7 +30,6 @@ from utils.config import (
     MASK_EPS,
     MAX_DEBUG_ROWS,
     MAX_ICONS,
-    MIN_IMPROVEMENT,
     MIN_PANEL_WIDTH,
     NMS_RADIUS,
     OUTPUT_PATH,
@@ -61,8 +61,60 @@ CANDIDATE_COLUMN_CHOICES = (
     "fill-empty",
     "over",
     "border-over-u",
+    "border-not-top",
 )
-DEFAULT_CANDIDATE_COLUMNS = ("placed", "top", "u1", "fill", "over", "border-over-u")
+DEFAULT_CANDIDATE_COLUMNS = ("placed", "top", "u1", "fill", "over", "border-over-u", "border-not-top")
+
+STATIC_REWARD_TERMS = (
+    ("STATIC_TOP_WEIGHT", "gain_top"),
+    ("STATIC_U1_WEIGHT", "gain_u1"),
+    ("STATIC_FILL_WEIGHT", "gain_fill"),
+)
+STATIC_PENALTY_TERMS = (
+    ("STATIC_BORDER_OUTSIDE_BLOB_WEIGHT", "pen_border_empty"),
+    ("STATIC_FILL_OUTSIDE_BLOB_WEIGHT", "pen_fill_empty"),
+    ("STATIC_BORDER_OVER_U_WEIGHT", "pen_border_over_u"),
+)
+MARGINAL_REWARD_TERMS = (
+    ("MARGINAL_TOP_WEIGHT", "gain_top"),
+    ("MARGINAL_U1_WEIGHT", "gain_u1"),
+    ("MARGINAL_COVER_WEIGHT", "gain_cover"),
+    ("MARGINAL_FILL_WEIGHT", "gain_fill"),
+)
+MARGINAL_PENALTY_TERMS = (
+    ("MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT", "pen_border_empty"),
+    ("MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT", "pen_fill_empty"),
+    ("MARGINAL_OVER_COVER_WEIGHT", "pen_over"),
+    ("MARGINAL_BORDER_OVER_U_WEIGHT", "pen_border_over_u"),
+    ("MARGINAL_BORDER_NOT_TOP_WEIGHT", "pen_border_not_top"),
+    ("MARGINAL_DUPLICATE_WEIGHT", "dup_pen"),
+    ("MARGINAL_ICON_COST", "icon_cost"),
+)
+STATIC_REWARD_WEIGHTS = {
+    "STATIC_TOP_WEIGHT": STATIC_TOP_WEIGHT,
+    "STATIC_U1_WEIGHT": STATIC_U1_WEIGHT,
+    "STATIC_FILL_WEIGHT": STATIC_FILL_WEIGHT,
+}
+STATIC_PENALTY_WEIGHTS = {
+    "STATIC_BORDER_OUTSIDE_BLOB_WEIGHT": STATIC_BORDER_OUTSIDE_BLOB_WEIGHT,
+    "STATIC_FILL_OUTSIDE_BLOB_WEIGHT": STATIC_FILL_OUTSIDE_BLOB_WEIGHT,
+    "STATIC_BORDER_OVER_U_WEIGHT": STATIC_BORDER_OVER_U_WEIGHT,
+}
+MARGINAL_REWARD_WEIGHTS = {
+    "MARGINAL_TOP_WEIGHT": MARGINAL_TOP_WEIGHT,
+    "MARGINAL_U1_WEIGHT": MARGINAL_U1_WEIGHT,
+    "MARGINAL_COVER_WEIGHT": MARGINAL_COVER_WEIGHT,
+    "MARGINAL_FILL_WEIGHT": MARGINAL_FILL_WEIGHT,
+}
+MARGINAL_PENALTY_WEIGHTS = {
+    "MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT": MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT,
+    "MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT": MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT,
+    "MARGINAL_OVER_COVER_WEIGHT": MARGINAL_OVER_COVER_WEIGHT,
+    "MARGINAL_BORDER_OVER_U_WEIGHT": MARGINAL_BORDER_OVER_U_WEIGHT,
+    "MARGINAL_BORDER_NOT_TOP_WEIGHT": MARGINAL_BORDER_NOT_TOP_WEIGHT,
+    "MARGINAL_DUPLICATE_WEIGHT": MARGINAL_DUPLICATE_WEIGHT,
+    "MARGINAL_ICON_COST": MARGINAL_ICON_COST,
+}
 
 
 @dataclass
@@ -146,6 +198,7 @@ class ScoreBreakdown:
     pen_fill_empty: float
     pen_over: float
     pen_border_over_u: float
+    pen_border_not_top: float
     dup_pen: float
     total: float
     top_map: np.ndarray
@@ -156,6 +209,7 @@ class ScoreBreakdown:
     fill_empty_map: np.ndarray
     over_map: np.ndarray
     border_over_u_map: np.ndarray
+    border_not_top_map: np.ndarray
 
 
 def load_observed(path: Path) -> np.ndarray:
@@ -419,6 +473,38 @@ def over_bgr(src_bgr: np.ndarray, src_a: float, dst_bgr: np.ndarray) -> np.ndarr
     return src_bgr * src_a + dst_bgr * (1.0 - src_a)
 
 
+def fill_over_border_evidence(
+    observed: np.ndarray,
+    icons: list[IconTemplate],
+    in_blob: np.ndarray,
+    t: np.ndarray,
+    dist_black: np.ndarray,
+) -> np.ndarray:
+    """Build fill-over-border evidence from the closest team-color expectation."""
+
+    best_dist_u = np.full(observed.shape[:2], np.inf, dtype=np.float32)
+    for icon in icons:
+        fill_bgr, border_bgr, edge_alpha = estimate_icon_fill_border_bgr_and_alpha(icon)
+        expected_u = over_bgr(fill_bgr, edge_alpha, border_bgr)
+        dist_u = np.linalg.norm(observed - expected_u.reshape(1, 1, 3), axis=2) * 255.0
+        best_dist_u = np.minimum(best_dist_u, dist_u.astype(np.float32))
+
+    return (
+        (best_dist_u <= FILL_MATCH_DISTANCE)
+        & (best_dist_u < dist_black)
+        & in_blob
+        & (t <= 0)
+    ).astype(np.float32)
+
+
+def top_border_evidence_from_black_distance(dist_black: np.ndarray, in_blob: np.ndarray) -> np.ndarray:
+    """Build slightly anti-aliased top-border evidence from dark foreground pixels."""
+
+    hard_t = ((dist_black <= TOP_BLACK_DISTANCE) & in_blob).astype(np.float32)
+    soft_t = cv2.GaussianBlur(hard_t, (3, 3), 0)
+    return np.clip(np.maximum(hard_t, soft_t * 0.50) * in_blob.astype(np.float32), 0.0, 1.0)
+
+
 def foreground_blob_mask(observed: np.ndarray) -> np.ndarray:
     """! @brief Build a coarse foreground blob mask from background distance.
 
@@ -450,15 +536,9 @@ def build_observation_maps(observed: np.ndarray, icons: list[IconTemplate]) -> t
     in_blob = blob > 0
     gray_u8 = cv2.cvtColor((observed * 255.0).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.uint8)
     dist_black = np.linalg.norm(observed, axis=2) * 255.0
-    t = ((dist_black <= TOP_BLACK_DISTANCE) & in_blob).astype(np.float32)
-    u = np.zeros_like(gray_u8, dtype=np.float32)
+    t = top_border_evidence_from_black_distance(dist_black, in_blob)
+    u = fill_over_border_evidence(observed, icons, in_blob, t, dist_black)
     d = np.zeros_like(gray_u8, dtype=np.float32)
-
-    for icon in icons:
-        fill_bgr, border_bgr, edge_alpha = estimate_icon_fill_border_bgr_and_alpha(icon)
-        expected_u = over_bgr(fill_bgr, edge_alpha, border_bgr)
-        dist_u = np.linalg.norm(observed - expected_u.reshape(1, 1, 3), axis=2) * 255.0
-        u = np.maximum(u, ((dist_u <= FILL_MATCH_DISTANCE) & in_blob & (t <= 0)).astype(np.float32))
 
     num, labels, stats, _ = cv2.connectedComponentsWithStats(blob, connectivity=8)
     for label in range(1, num):
@@ -553,14 +633,20 @@ def score_static(c: Candidate, t: np.ndarray, u: np.ndarray, d: np.ndarray, e: n
     pen_border_empty = float(np.sum(e_roi * border_w))
     pen_fill_empty = float(np.sum(e_roi * fill_w))
     pen_border_over_u = float(np.sum(u_roi * border_w))
+    top_weight = STATIC_TOP_WEIGHT
+    u1_weight = STATIC_U1_WEIGHT
+    fill_weight = STATIC_FILL_WEIGHT
+    border_empty_weight = STATIC_BORDER_OUTSIDE_BLOB_WEIGHT
+    fill_empty_weight = STATIC_FILL_OUTSIDE_BLOB_WEIGHT
+    border_over_u_weight = STATIC_BORDER_OVER_U_WEIGHT
 
     return (
-        STATIC_TOP_WEIGHT * gain_top
-        + STATIC_U1_WEIGHT * gain_u1
-        + STATIC_FILL_WEIGHT * gain_fill
-        - STATIC_BORDER_OUTSIDE_BLOB_WEIGHT * pen_border_empty
-        - STATIC_FILL_OUTSIDE_BLOB_WEIGHT * pen_fill_empty
-        - STATIC_BORDER_OVER_U_WEIGHT * pen_border_over_u
+        top_weight * gain_top
+        + u1_weight * gain_u1
+        + fill_weight * gain_fill
+        - border_empty_weight * pen_border_empty
+        - fill_empty_weight * pen_fill_empty
+        - border_over_u_weight * pen_border_over_u
     )
 
 
@@ -679,25 +765,44 @@ def score_breakdown(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d
     border_over_u_local = u_roi * border_w * exposed_factor * np.clip(1.0 - u1_pred, 0.0, 1.0)
     pen_border_over_u = float(np.sum(border_over_u_local))
 
+    border_not_top_local = np.zeros_like(t_roi, dtype=np.float32)
+    supported_border = np.clip(t_roi + u_roi, 0.0, 1.0)
+    border_not_top_local = border_w * exposed_factor * np.clip(1.0 - supported_border, 0.0, 1.0) * np.clip(1.0 - e_roi, 0.0, 1.0)
+    pen_border_not_top = float(np.sum(border_not_top_local))
+
     dup_pen = 0.0
     for idx in h.picks:
         p = CANDIDATES[idx]
-        if p.icon_idx == c.icon_idx:
+        if same_template_family(p, c):
             dist2 = (p.cx - c.cx) ** 2 + (p.cy - c.cy) ** 2
-            if dist2 < (NMS_RADIUS * NMS_RADIUS):
+            radius = duplicate_penalty_radius(p, c)
+            if dist2 < (radius * radius):
                 dup_pen += 1.0
 
+    top_weight = MARGINAL_TOP_WEIGHT
+    u1_weight = MARGINAL_U1_WEIGHT
+    cover_weight = MARGINAL_COVER_WEIGHT
+    fill_weight = MARGINAL_FILL_WEIGHT
+    border_empty_weight = MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT
+    fill_empty_weight = MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT
+    over_cover_weight = MARGINAL_OVER_COVER_WEIGHT
+    border_over_u_weight = MARGINAL_BORDER_OVER_U_WEIGHT
+    border_not_top_weight = MARGINAL_BORDER_NOT_TOP_WEIGHT
+    duplicate_weight = MARGINAL_DUPLICATE_WEIGHT
+    icon_cost = MARGINAL_ICON_COST
+
     total = (
-        MARGINAL_TOP_WEIGHT * gain_top
-        + MARGINAL_U1_WEIGHT * gain_u1
-        + MARGINAL_COVER_WEIGHT * gain_cover
-        + MARGINAL_FILL_WEIGHT * gain_fill
-        - MARGINAL_BORDER_OUTSIDE_BLOB_WEIGHT * pen_border_empty
-        - MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT * pen_fill_empty
-        - MARGINAL_OVER_COVER_WEIGHT * pen_over
-        - MARGINAL_BORDER_OVER_U_WEIGHT * pen_border_over_u
-        - MARGINAL_DUPLICATE_WEIGHT * dup_pen
-        - MARGINAL_ICON_COST
+        top_weight * gain_top
+        + u1_weight * gain_u1
+        + cover_weight * gain_cover
+        + fill_weight * gain_fill
+        - border_empty_weight * pen_border_empty
+        - fill_empty_weight * pen_fill_empty
+        - over_cover_weight * pen_over
+        - border_over_u_weight * pen_border_over_u
+        - border_not_top_weight * pen_border_not_top
+        - duplicate_weight * dup_pen
+        - icon_cost
     )
 
     def full(local: np.ndarray) -> np.ndarray:
@@ -720,6 +825,7 @@ def score_breakdown(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d
         pen_fill_empty=pen_fill_empty,
         pen_over=pen_over,
         pen_border_over_u=pen_border_over_u,
+        pen_border_not_top=pen_border_not_top,
         dup_pen=dup_pen,
         total=total,
         top_map=full(top_local),
@@ -730,6 +836,7 @@ def score_breakdown(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d
         fill_empty_map=full(fill_empty_local),
         over_map=full(over_local),
         border_over_u_map=full(border_over_u_local),
+        border_not_top_map=full(border_not_top_local),
     )
 
 
@@ -746,6 +853,30 @@ def marginal_score(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d:
     """
 
     return score_breakdown(c, h, t, u, d, e).total
+
+
+def same_template_family(a: Candidate, b: Candidate) -> bool:
+    """Return true for same-shape alternatives such as C-dot/W-dot or C-triang/W-triang."""
+
+    a_visible = float(np.sum(a.visible_mask))
+    b_visible = float(np.sum(b.visible_mask))
+    if a_visible <= MASK_EPS or b_visible <= MASK_EPS:
+        return False
+    return min(a_visible, b_visible) / max(a_visible, b_visible) >= 0.85
+
+
+def is_vehicle_family_candidate(candidate: Candidate) -> bool:
+    """Classify a template family by visible area; triangles are substantially larger than dots."""
+
+    return float(np.sum(candidate.visible_mask)) > 900.0
+
+
+def duplicate_penalty_radius(a: Candidate, b: Candidate) -> int:
+    """Use a wider near-duplicate penalty for vehicle-shaped candidates."""
+
+    if is_vehicle_family_candidate(a) and is_vehicle_family_candidate(b):
+        return NMS_RADIUS * 2
+    return NMS_RADIUS
 
 
 def replay_hypothesis(picks: list[int], shape: tuple[int, int], t: np.ndarray, u: np.ndarray, d: np.ndarray, e: np.ndarray) -> Hypothesis:
@@ -919,7 +1050,7 @@ def beam_search(cands: list[Candidate], shape: tuple[int, int], t: np.ndarray, u
                 if gain > best_gain:
                     best_gain = gain
 
-        if not expanded or best_gain < MIN_IMPROVEMENT:
+        if not expanded:
             break
 
         expanded.sort(key=lambda x: x.score, reverse=True)
@@ -1275,6 +1406,7 @@ def debug_prediction_row(
         "fill-empty": lambda: penalty_panel(breakdown.fill_empty_map, f"{label} fill outside blob", breakdown.pen_fill_empty),
         "over": lambda: penalty_panel(breakdown.over_map, f"{label} over-cover", breakdown.pen_over),
         "border-over-u": lambda: penalty_panel(breakdown.border_over_u_map, f"{label} border-over-U", breakdown.pen_border_over_u),
+        "border-not-top": lambda: penalty_panel(breakdown.border_not_top_map, f"{label} border not top", breakdown.pen_border_not_top),
     }
     row_panels = [panel_by_column[column]() for column in columns]
     row_h = max(p.shape[0] for p in row_panels)
@@ -1607,7 +1739,7 @@ def main() -> None:
         print(f"  {icons[c.icon_idx].name} at ({c.cx}, {c.cy})")
         print(f"  static score: {c.static_score:.3f}")
         print(f"  scaled marginal score: {breakdown.total:.3f}")
-        print(f"  threshold to be accepted: > 0 and step best >= {MIN_IMPROVEMENT:.3f}")
+        print("  threshold to be accepted: > 0 after per-icon cost")
         print("  weighted score terms:")
         print(f"    + top border: {MARGINAL_TOP_WEIGHT * breakdown.gain_top:.3f} ({MARGINAL_TOP_WEIGHT} * {breakdown.gain_top:.3f})")
         print(f"    + under-one border: {MARGINAL_U1_WEIGHT * breakdown.gain_u1:.3f} ({MARGINAL_U1_WEIGHT} * {breakdown.gain_u1:.3f})")
@@ -1617,6 +1749,7 @@ def main() -> None:
         print(f"    - fill outside blob: {MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT * breakdown.pen_fill_empty:.3f} ({MARGINAL_FILL_OUTSIDE_BLOB_WEIGHT} * {breakdown.pen_fill_empty:.3f})")
         print(f"    - over cover: {MARGINAL_OVER_COVER_WEIGHT * breakdown.pen_over:.3f} ({MARGINAL_OVER_COVER_WEIGHT} * {breakdown.pen_over:.3f})")
         print(f"    - border over U: {MARGINAL_BORDER_OVER_U_WEIGHT * breakdown.pen_border_over_u:.3f} ({MARGINAL_BORDER_OVER_U_WEIGHT} * {breakdown.pen_border_over_u:.3f})")
+        print(f"    - border not top: {MARGINAL_BORDER_NOT_TOP_WEIGHT * breakdown.pen_border_not_top:.3f} ({MARGINAL_BORDER_NOT_TOP_WEIGHT} * {breakdown.pen_border_not_top:.3f})")
         print(f"    - duplicate: {MARGINAL_DUPLICATE_WEIGHT * breakdown.dup_pen:.3f} ({MARGINAL_DUPLICATE_WEIGHT} * {breakdown.dup_pen:.3f})")
         print(f"    - icon cost: {MARGINAL_ICON_COST:.3f}")
 

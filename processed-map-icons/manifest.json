@@ -53,6 +53,58 @@
       "edge_alpha": 0.7607843279838562,
       "offset_x": 23.1,
       "offset_y": 19.8
+    },
+    {
+      "label": "W-dot",
+      "name": "W-dot-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-dot-act.png",
+      "scaled_rgba": "W-dot-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-dot-act-grey-scale-approximation.png",
+      "preview_rgba": "W-dot-act-preview.png",
+      "fill_mask": "W-dot-act-fill-mask.png",
+      "border_mask": "W-dot-act-border-mask.png",
+      "empty_mask": "W-dot-act-empty-mask.png",
+      "visible_mask": "W-dot-act-visible-mask.png",
+      "high_alpha_mask": "W-dot-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.45926401019096375,
+        0.23379206657409668,
+        0.0
+      ],
+      "border_bgr": [
+        0.02515856735408306,
+        0.01319844275712967,
+        0.0
+      ],
+      "edge_alpha": 0.6745098233222961,
+      "offset_x": 16.5,
+      "offset_y": 16.5
+    },
+    {
+      "label": "W-triang",
+      "name": "W-triang-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-triang-act.png",
+      "scaled_rgba": "W-triang-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-triang-act-grey-scale-approximation.png",
+      "preview_rgba": "W-triang-act-preview.png",
+      "fill_mask": "W-triang-act-fill-mask.png",
+      "border_mask": "W-triang-act-border-mask.png",
+      "empty_mask": "W-triang-act-empty-mask.png",
+      "visible_mask": "W-triang-act-visible-mask.png",
+      "high_alpha_mask": "W-triang-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.548730731010437,
+        0.34930434823036194,
+        0.14965544641017914
+      ],
+      "border_bgr": [
+        0.013974469155073166,
+        0.009278729557991028,
+        0.0037185242399573326
+      ],
+      "edge_alpha": 0.7607843279838562,
+      "offset_x": 23.1,
+      "offset_y": 19.8
     }
   ]
 }
