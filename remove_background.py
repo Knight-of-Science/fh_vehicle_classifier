@@ -411,6 +411,25 @@ def cleanup_small_blobs(
     return icon_mask
 
 
+def cleanup_post_core_small_foreground(
+    icon_mask: np.ndarray,
+    hud_mask: np.ndarray,
+    log: RemovalLog,
+    removed_foreground_mask: np.ndarray,
+) -> np.ndarray:
+    """Remove small foreground fragments created by core-distance pruning."""
+
+    return flip_small_components(
+        icon_mask,
+        target_value=True,
+        replacement_value=False,
+        hud_mask=hud_mask,
+        log=log,
+        kind="post_core_small_foreground_cluster_removed",
+        removed_foreground_mask=removed_foreground_mask,
+    )
+
+
 def remove_foreground_far_from_core(
     icon_mask: np.ndarray,
     hud_mask: np.ndarray,
@@ -524,12 +543,11 @@ def build_icon_mask(
             continue
         icon_mask[labels == component_idx] = True
 
-    grow_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    icon_mask_u8 = cv2.dilate(icon_mask.astype(np.uint8) * 255, grow_kernel, iterations=1)
-    icon_mask = icon_mask_u8 > 0
+    icon_mask = icon_mask.astype(bool)
     icon_mask[hud_mask] = False
     icon_mask = cleanup_small_blobs(icon_mask, hud_mask, log, removed_foreground_mask)
     icon_mask = remove_foreground_far_from_core(icon_mask, hud_mask, log, removed_foreground_mask)
+    icon_mask = cleanup_post_core_small_foreground(icon_mask, hud_mask, log, removed_foreground_mask)
     return remove_boundary_touching_components(icon_mask, hud_mask, log, removed_foreground_mask)
 
 
