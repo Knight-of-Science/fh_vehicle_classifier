@@ -14,7 +14,16 @@ import cv2
 import numpy as np
 
 import detect_overlapping_map_icons as detector
-from utils.config import FILL_MATCH_DISTANCE, ROOT, SAT, TOP_BLACK_DISTANCE
+from utils.config import (
+    COLONIAL_FILL_MATCH_DISTANCE,
+    COLONIAL_TOP_BLACK_DISTANCE,
+    FILL_MATCH_DISTANCE,
+    ROOT,
+    SAT,
+    TOP_BLACK_DISTANCE,
+    WARDEN_FILL_MATCH_DISTANCE,
+    WARDEN_TOP_BLACK_DISTANCE,
+)
 
 
 DEFAULT_INPUT_PATH = ROOT / "full_input" / "test_1" / "test_1_raw.png"
@@ -82,6 +91,19 @@ class Crop:
     mask: np.ndarray
 
 
+@dataclass(frozen=True)
+class ObservationMaps:
+    """Evidence maps for candidate scoring and debug display."""
+
+    t: np.ndarray
+    u: np.ndarray
+    d: np.ndarray
+    e: np.ndarray
+    fvis: np.ndarray
+    t_by_team: dict[str, np.ndarray]
+    u_by_team: dict[str, np.ndarray]
+
+
 def default_icon_mask_path(input_path: Path) -> Path:
     """Build the default sibling icon-mask path for an input image."""
 
@@ -92,6 +114,12 @@ def default_hud_mask_path(input_path: Path) -> Path:
     """Build the default sibling HUD-mask path for an input image."""
 
     return input_path.with_name(f"{input_path.stem}_hud_mask.png")
+
+
+def default_removed_foreground_mask_path(input_path: Path) -> Path:
+    """Build the default sibling removed-foreground debug-mask path."""
+
+    return input_path.with_name(f"{input_path.stem}_removed_foreground_mask.png")
 
 
 INVALID_OUTPUT_LABEL_CHARS = set('<>:"/\\|?*')
@@ -201,6 +229,20 @@ def load_optional_mask(path: Path | None, shape: tuple[int, int]) -> tuple[np.nd
     return mask >= 128, str(path)
 
 
+def load_removed_foreground_mask(path: Path | None, shape: tuple[int, int]) -> tuple[np.ndarray, str | None]:
+    """Load a remove_background debug mask where gray pixels mark removed foreground."""
+
+    if path is None or not path.exists():
+        return np.zeros(shape, dtype=bool), None
+
+    mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if mask is None:
+        raise FileNotFoundError(path)
+    if mask.shape != shape:
+        raise ValueError(f"Mask shape {mask.shape} does not match input shape {shape}: {path}")
+    return ((mask > 0) & (mask < 255)), str(path)
+
+
 def label_blobs(icon_mask: np.ndarray, blob_id: int | None = None) -> list[Blob]:
     """Label 4-connected foreground blobs from an icon mask."""
 
@@ -248,18 +290,56 @@ def max_template_padding(icons: list[detector.IconTemplate]) -> int:
     return max_side + 8
 
 
+def template_team_from_name(icon_name: str) -> str:
+    """Infer a template's authored team from its filename prefix."""
+
+    if icon_name.startswith("W-"):
+        return "warden"
+    if icon_name.startswith("C-"):
+        return "colonial"
+    return "unknown"
+
+
 def build_masked_observation_maps(
     observed: np.ndarray,
     blob_mask: np.ndarray,
     icons: list[detector.IconTemplate],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> ObservationMaps:
     """Build detector evidence maps from an explicit foreground blob mask."""
 
     in_blob = blob_mask.astype(bool)
     gray_u8 = cv2.cvtColor((observed * 255.0).astype(np.uint8), cv2.COLOR_BGR2GRAY)
     dist_black = np.linalg.norm(observed, axis=2) * 255.0
-    t = detector.top_border_evidence_from_black_distance(dist_black, in_blob)
-    u = detector.fill_over_border_evidence(observed, icons, in_blob, t, dist_black)
+    colonial_icons = [icon for icon in icons if template_team_from_name(icon.name) == "colonial"]
+    warden_icons = [icon for icon in icons if template_team_from_name(icon.name) == "warden"]
+    t_colonial = detector.top_border_evidence_from_black_distance(
+        dist_black,
+        in_blob,
+        COLONIAL_TOP_BLACK_DISTANCE,
+    )
+    t_warden = detector.top_border_evidence_from_black_distance(
+        dist_black,
+        in_blob,
+        WARDEN_TOP_BLACK_DISTANCE,
+    )
+    u_colonial = detector.fill_over_border_evidence(
+        observed,
+        colonial_icons or icons,
+        in_blob,
+        t_colonial,
+        dist_black,
+        COLONIAL_FILL_MATCH_DISTANCE,
+    )
+    u_warden = detector.fill_over_border_evidence(
+        observed,
+        warden_icons or icons,
+        in_blob,
+        t_warden,
+        dist_black,
+        WARDEN_FILL_MATCH_DISTANCE,
+    )
+    t = np.maximum(t_colonial, t_warden)
+    u = np.maximum(u_colonial, u_warden)
     d = np.zeros_like(gray_u8, dtype=np.float32)
 
     blob_u8 = in_blob.astype(np.uint8)
@@ -277,7 +357,15 @@ def build_masked_observation_maps(
 
     e = (1.0 - in_blob.astype(np.float32)).astype(np.float32)
     fvis = np.clip(1.0 - t, 0.0, 1.0) * in_blob.astype(np.float32)
-    return t, u, d, e, fvis
+    return ObservationMaps(
+        t=t,
+        u=u,
+        d=d,
+        e=e,
+        fvis=fvis,
+        t_by_team={"colonial": t_colonial, "warden": t_warden, "unknown": t},
+        u_by_team={"colonial": u_colonial, "warden": u_warden, "unknown": u},
+    )
 
 
 def build_center_search_mask(blob_mask: np.ndarray) -> np.ndarray:
@@ -291,15 +379,14 @@ def build_center_search_mask(blob_mask: np.ndarray) -> np.ndarray:
 def generate_candidates_in_mask(
     icons: list[detector.IconTemplate],
     observed: np.ndarray,
-    t: np.ndarray,
-    u: np.ndarray,
-    d: np.ndarray,
-    e: np.ndarray,
+    maps: ObservationMaps,
     center_mask: np.ndarray,
 ) -> list[detector.Candidate]:
     """Generate candidates whose centers are inside a current-blob search mask."""
 
     height, width = observed.shape[:2]
+    observed_u8 = np.clip(observed * 255.0, 0, 255).astype(np.uint8)
+    blob_mask = maps.e <= 0.0
     all_candidates: list[detector.Candidate] = []
     for icon_idx, icon in enumerate(icons):
         icon_candidates: list[detector.Candidate] = []
@@ -311,7 +398,14 @@ def generate_candidates_in_mask(
                 if candidate is None:
                     continue
                 candidate.icon_idx = icon_idx
-                candidate.static_score = detector.score_static(candidate, t, u, d, e)
+                team, team_bgr = detect_team_for_candidate(observed_u8, blob_mask, candidate)
+                if team == "unknown":
+                    team = template_team_from_name(icon.name)
+                candidate.team = team
+                candidate.team_bgr = team_bgr
+                candidate.t_map = maps.t_by_team.get(team, maps.t)
+                candidate.u_map = maps.u_by_team.get(team, maps.u)
+                candidate.static_score = detector.score_static(candidate, maps.t, maps.u, maps.d, maps.e)
                 if candidate.static_score > 0:
                     icon_candidates.append(candidate)
         icon_candidates.sort(key=lambda item: item.static_score, reverse=True)
@@ -328,6 +422,7 @@ def top_border_coverage(candidate: detector.Candidate, t: np.ndarray) -> float:
     if border_total <= detector.MASK_EPS:
         return 0.0
 
+    t, _u = detector.candidate_evidence_maps(candidate, t, t)
     sl = np.s_[candidate.y0 : candidate.y1, candidate.x0 : candidate.x1]
     supported = float(np.sum(t[sl] * candidate.border_mask))
     return supported / border_total
@@ -624,10 +719,11 @@ def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> d
         }
 
     observed = crop.observed.astype(np.float32) / 255.0
-    t, u, d, e, _fvis = build_masked_observation_maps(observed, crop.mask, icons)
+    maps = build_masked_observation_maps(observed, crop.mask, icons)
+    t, u, d, e = maps.t, maps.u, maps.d, maps.e
 
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, t, u, d, e, center_search_mask)
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
     result: dict[str, Any] = {
@@ -674,6 +770,21 @@ def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> d
     return result
 
 
+def no_detection_blob_result(blob: Blob) -> dict[str, Any]:
+    """Build a blob record without running template matching."""
+
+    return {
+        "blob_id": blob.blob_id,
+        "bbox": {"x": blob.x, "y": blob.y, "w": blob.w, "h": blob.h},
+        "area": blob.area,
+        "candidate_count": 0,
+        "searched_candidate_count": 0,
+        "score": 0.0,
+        "status": "not_run",
+        "detections": [],
+    }
+
+
 def score_formula_template(
     label: str,
     reward_terms: tuple[tuple[str, str], ...],
@@ -714,6 +825,7 @@ def plugged_score_formula(
 def static_score_formula(candidate: detector.Candidate, t: np.ndarray, u: np.ndarray, d: np.ndarray, e: np.ndarray) -> str:
     """Return the expanded static score formula for a search candidate."""
 
+    t, u = detector.candidate_evidence_maps(candidate, t, u)
     sl = np.s_[candidate.y0 : candidate.y1, candidate.x0 : candidate.x1]
     t_roi, u_roi, d_roi, e_roi = t[sl], u[sl], d[sl], e[sl]
     border_w = candidate.border_mask
@@ -831,33 +943,226 @@ def best_final_next_candidate_attempt(
     return max(pool, key=lambda attempt: float(attempt["net_gain"]))
 
 
+def final_next_replacement_attempt(
+    hypothesis: detector.Hypothesis,
+    attempt: dict[str, Any],
+    candidates: list[detector.Candidate],
+    shape: tuple[int, int],
+    t: np.ndarray,
+    u: np.ndarray,
+    d: np.ndarray,
+    e: np.ndarray,
+) -> dict[str, Any] | None:
+    """Score a failed next candidate as a replacement for the preceding pick."""
+
+    insertion_index = int(attempt["insertion_index"])
+    if insertion_index <= 0 or not hypothesis.picks:
+        return None
+
+    replace_pick_index = min(insertion_index - 1, len(hypothesis.picks) - 1)
+    candidate_idx = int(attempt["candidate_idx"])
+    candidate = candidates[candidate_idx]
+    replaced_candidate_idx = int(hypothesis.picks[replace_pick_index])
+    replaced_candidate = candidates[replaced_candidate_idx]
+    prefix_hypothesis = detector.replay_hypothesis(
+        hypothesis.picks[:replace_pick_index],
+        shape,
+        t,
+        u,
+        d,
+        e,
+    )
+    candidate_breakdown = detector.score_breakdown(candidate, prefix_hypothesis, t, u, d, e)
+    replaced_breakdown = detector.score_breakdown(replaced_candidate, prefix_hypothesis, t, u, d, e)
+
+    replacement_picks = hypothesis.picks.copy()
+    replacement_picks[replace_pick_index] = candidate_idx
+    replacement_hypothesis = detector.replay_hypothesis(replacement_picks, shape, t, u, d, e)
+
+    return {
+        "replace_pick_index": replace_pick_index,
+        "replace_order": replace_pick_index + 1,
+        "replaced_candidate_idx": replaced_candidate_idx,
+        "replaced_candidate": replaced_candidate,
+        "breakdown": candidate_breakdown,
+        "replaced_breakdown": replaced_breakdown,
+        "slot_delta": candidate_breakdown.total - replaced_breakdown.total,
+        "stack_delta": replacement_hypothesis.score - hypothesis.score,
+        "replacement_score": replacement_hypothesis.score,
+        "top_ok": hypothesis_has_supported_top(replacement_hypothesis, t),
+        "duplicate": hypothesis_has_exact_family_duplicate(replacement_hypothesis),
+        "hypothesis": replacement_hypothesis,
+    }
+
+
+def best_append_continuation_attempt(
+    prefix_picks: list[int],
+    candidates: list[detector.Candidate],
+    shape: tuple[int, int],
+    t: np.ndarray,
+    u: np.ndarray,
+    d: np.ndarray,
+    e: np.ndarray,
+) -> dict[str, Any] | None:
+    """Find the best next candidate when a replacement prefix is held fixed."""
+
+    if not prefix_picks:
+        return None
+
+    prefix_hypothesis = detector.replay_hypothesis(prefix_picks, shape, t, u, d, e)
+    attempts: list[dict[str, Any]] = []
+    picked = set(prefix_picks)
+    for candidate_idx, candidate in enumerate(candidates):
+        if candidate_idx in picked:
+            continue
+        breakdown = detector.score_breakdown(candidate, prefix_hypothesis, t, u, d, e)
+        next_picks = prefix_picks + [candidate_idx]
+        next_hypothesis = detector.replay_hypothesis(next_picks, shape, t, u, d, e)
+        top_ok = hypothesis_has_supported_top(next_hypothesis, t)
+        duplicate = hypothesis_has_exact_family_duplicate(next_hypothesis)
+        if duplicate:
+            reason = "exact_same_family_duplicate"
+        elif not top_ok:
+            reason = "top_border_gate"
+        elif breakdown.total <= 0:
+            reason = "non_positive_gain"
+        else:
+            reason = "would_extend_hypothesis"
+        attempts.append(
+            {
+                "candidate_idx": candidate_idx,
+                "candidate": candidate,
+                "breakdown": breakdown,
+                "reason": reason,
+                "top_ok": top_ok,
+                "duplicate": duplicate,
+                "valid_for_growth": top_ok and not duplicate and breakdown.total > 0,
+                "hypothesis": next_hypothesis,
+            }
+        )
+
+    if not attempts:
+        return None
+    pool = [attempt for attempt in attempts if not attempt["duplicate"] and attempt["top_ok"]]
+    if not pool:
+        pool = attempts
+    return max(pool, key=lambda attempt: float(attempt["breakdown"].total))
+
+
+def final_next_slot_race_attempts(
+    hypothesis: detector.Hypothesis,
+    attempt: dict[str, Any],
+    candidates: list[detector.Candidate],
+    shape: tuple[int, int],
+    t: np.ndarray,
+    u: np.ndarray,
+    d: np.ndarray,
+    e: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Score the final failed candidate against every accepted pick slot."""
+
+    candidate_idx = int(attempt["candidate_idx"])
+    candidate = candidates[candidate_idx]
+    races: list[dict[str, Any]] = []
+    for replace_pick_index, replaced_candidate_idx in enumerate(hypothesis.picks):
+        replaced_candidate_idx = int(replaced_candidate_idx)
+        replaced_candidate = candidates[replaced_candidate_idx]
+        prefix_picks = hypothesis.picks[:replace_pick_index]
+        prefix_hypothesis = detector.replay_hypothesis(prefix_picks, shape, t, u, d, e)
+        candidate_breakdown = detector.score_breakdown(candidate, prefix_hypothesis, t, u, d, e)
+        replaced_breakdown = detector.score_breakdown(replaced_candidate, prefix_hypothesis, t, u, d, e)
+        replacement_prefix = prefix_picks + [candidate_idx]
+        replacement_hypothesis = detector.replay_hypothesis(replacement_prefix, shape, t, u, d, e)
+        continuation_attempt = best_append_continuation_attempt(replacement_prefix, candidates, shape, t, u, d, e)
+        races.append(
+            {
+                "replace_pick_index": replace_pick_index,
+                "replace_order": replace_pick_index + 1,
+                "candidate_idx": candidate_idx,
+                "candidate": candidate,
+                "replaced_candidate_idx": replaced_candidate_idx,
+                "replaced_candidate": replaced_candidate,
+                "breakdown": candidate_breakdown,
+                "replaced_breakdown": replaced_breakdown,
+                "slot_delta": candidate_breakdown.total - replaced_breakdown.total,
+                "replacement_prefix": replacement_prefix,
+                "replacement_score": replacement_hypothesis.score,
+                "replacement_top_ok": hypothesis_has_supported_top(replacement_hypothesis, t),
+                "replacement_duplicate": hypothesis_has_exact_family_duplicate(replacement_hypothesis),
+                "continuation": continuation_attempt,
+            }
+        )
+    return races
+
+
+def format_candidate_reference(
+    candidate_idx: int,
+    candidate: detector.Candidate,
+    crop: Crop,
+    icons: list[detector.IconTemplate],
+) -> str:
+    """Return a compact candidate id, template, and global center string."""
+
+    return (
+        f"candidate {candidate_idx} {icons[candidate.icon_idx].name} "
+        f"global=({candidate.cx + crop.x},{candidate.cy + crop.y})"
+    )
+
+
+def score_terms_summary(breakdown: detector.ScoreBreakdown) -> str:
+    """Return the most useful score terms for one compact race row."""
+
+    return (
+        f"top={breakdown.gain_top:.3f} u1={breakdown.gain_u1:.3f} fill={breakdown.gain_fill:.3f} "
+        f"pen_over={breakdown.pen_over:.3f} pen_border_over_u={breakdown.pen_border_over_u:.3f} "
+        f"pen_border_not_top={breakdown.pen_border_not_top:.3f} dup={breakdown.dup_pen:.3f}"
+    )
+
+
 def print_final_next_candidate_attempt(
     attempt: dict[str, Any],
+    replacement_attempt: dict[str, Any] | None,
     crop: Crop,
     icons: list[detector.IconTemplate],
     t: np.ndarray,
     verbose: bool,
 ) -> None:
-    """Print diagnostic score data for the final next candidate insertion."""
+    """Print diagnostic score data for the final next candidate."""
 
     candidate = attempt["candidate"]
     candidate_idx = int(attempt["candidate_idx"])
-    breakdown = attempt["breakdown"]
+    growth_breakdown = attempt["breakdown"]
+    breakdown = replacement_attempt["breakdown"] if replacement_attempt is not None else growth_breakdown
     icon_name = icons[candidate.icon_idx].name
     team, team_bgr = detect_team_for_candidate(crop.observed, crop.mask, candidate)
     corrected_template = team_corrected_template_name(icon_name, team)
+    replacement_summary = "replacement=none"
+    if replacement_attempt is not None:
+        replaced_candidate = replacement_attempt["replaced_candidate"]
+        replaced_icon_name = icons[replaced_candidate.icon_idx].name
+        replacement_summary = (
+            f"replaces_pick={replacement_attempt['replace_order']} "
+            f"replaced_candidate={replacement_attempt['replaced_candidate_idx']} {replaced_icon_name} "
+            f"replacement_delta={replacement_attempt['slot_delta']:.3f} "
+            f"stack_delta={replacement_attempt['stack_delta']:.3f} "
+            f"replacement_score={replacement_attempt['replacement_score']:.3f} "
+            f"replacement_top_ok={replacement_attempt['top_ok']} "
+            f"replacement_duplicate={replacement_attempt['duplicate']}"
+        )
     print(
         f"final_next_candidate: candidate {candidate_idx} {icon_name} "
         f"corrected_template={corrected_template} kind={icon_kind(icon_name)} "
         f"team={team} team_bgr={list(team_bgr)} "
         f"global=({candidate.cx + crop.x},{candidate.cy + crop.y}) "
         f"inserted_at={attempt['insertion_index']} reason={attempt['reason']} "
-        f"net_gain={attempt['net_gain']:.3f} marginal={breakdown.total:.3f} "
+        f"growth_net_gain={attempt['net_gain']:.3f} growth_marginal={growth_breakdown.total:.3f} "
+        f"marginal={breakdown.total:.3f} {replacement_summary} "
         f"top_border_coverage={top_border_coverage(candidate, t):.3f}",
         flush=True,
     )
+    score_label = "replacement_score_data" if replacement_attempt is not None else "insertion_score_data"
     print(
-        f"final_next_candidate score_data: top={breakdown.gain_top:.3f} u1={breakdown.gain_u1:.3f} "
+        f"final_next_candidate {score_label}: top={breakdown.gain_top:.3f} u1={breakdown.gain_u1:.3f} "
         f"cover={breakdown.gain_cover:.3f} fill={breakdown.gain_fill:.3f} "
         f"pen_border_out={breakdown.pen_border_empty:.3f} pen_fill_out={breakdown.pen_fill_empty:.3f} "
         f"pen_over={breakdown.pen_over:.3f} pen_border_over_u={breakdown.pen_border_over_u:.3f} "
@@ -869,6 +1174,233 @@ def print_final_next_candidate_attempt(
             f"final_next_candidate candidate {candidate_idx} marginal {breakdown.total:.3f} = {marginal_score_formula(breakdown)}",
             flush=True,
         )
+        if replacement_attempt is not None:
+            replaced_candidate_idx = int(replacement_attempt["replaced_candidate_idx"])
+            replaced_breakdown = replacement_attempt["replaced_breakdown"]
+            print(
+                f"final_next_candidate replaced candidate {replaced_candidate_idx} marginal "
+                f"{replaced_breakdown.total:.3f} = {marginal_score_formula(replaced_breakdown)}",
+                flush=True,
+            )
+
+
+def print_final_next_slot_races(
+    races: list[dict[str, Any]],
+    crop: Crop,
+    icons: list[detector.IconTemplate],
+    verbose: bool,
+) -> None:
+    """Print failed-candidate replacement races for each accepted pick slot."""
+
+    if not races:
+        print("failed_candidate_slot_races: none", flush=True)
+        return
+
+    candidate_idx = int(races[0]["candidate_idx"])
+    candidate = races[0]["candidate"]
+    print(
+        f"failed_candidate_slot_races: {format_candidate_reference(candidate_idx, candidate, crop, icons)}",
+        flush=True,
+    )
+    for race in races:
+        replaced_candidate_idx = int(race["replaced_candidate_idx"])
+        replaced_candidate = race["replaced_candidate"]
+        breakdown = race["breakdown"]
+        replaced_breakdown = race["replaced_breakdown"]
+        print(
+            f"  replace pick {race['replace_order']}: failed marginal={breakdown.total:.3f} "
+            f"vs accepted {format_candidate_reference(replaced_candidate_idx, replaced_candidate, crop, icons)} "
+            f"marginal={replaced_breakdown.total:.3f} delta={race['slot_delta']:.3f} "
+            f"replacement_score={race['replacement_score']:.3f} "
+            f"replacement_top_ok={race['replacement_top_ok']} replacement_duplicate={race['replacement_duplicate']} "
+            f"failed_terms=({score_terms_summary(breakdown)}) "
+            f"accepted_terms=({score_terms_summary(replaced_breakdown)})",
+            flush=True,
+        )
+        continuation = race["continuation"]
+        if continuation is None:
+            print("    best_continuation: none", flush=True)
+        else:
+            continuation_idx = int(continuation["candidate_idx"])
+            continuation_candidate = continuation["candidate"]
+            continuation_breakdown = continuation["breakdown"]
+            print(
+                f"    best_continuation: {format_candidate_reference(continuation_idx, continuation_candidate, crop, icons)} "
+                f"marginal={continuation_breakdown.total:.3f} reason={continuation['reason']} "
+                f"stack_score={continuation['hypothesis'].score:.3f} "
+                f"terms=({score_terms_summary(continuation_breakdown)})",
+                flush=True,
+            )
+        if verbose:
+            print(
+                f"    failed formula = {marginal_score_formula(breakdown)}",
+                flush=True,
+            )
+            print(
+                f"    accepted formula = {marginal_score_formula(replaced_breakdown)}",
+                flush=True,
+            )
+            if continuation is not None:
+                print(
+                    f"    continuation formula = {marginal_score_formula(continuation['breakdown'])}",
+                    flush=True,
+                )
+
+
+def accepted_insertion_race_attempts(
+    hypothesis: detector.Hypothesis,
+    candidates: list[detector.Candidate],
+    shape: tuple[int, int],
+    t: np.ndarray,
+    u: np.ndarray,
+    d: np.ndarray,
+    e: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Reconstruct accepted discoveries and score every possible insertion slot."""
+
+    races: list[dict[str, Any]] = []
+    current_picks: list[int] = []
+    current_hypothesis = detector.replay_hypothesis(current_picks, shape, t, u, d, e)
+    for discovery_order, (candidate_idx, chosen_insertion_index) in enumerate(hypothesis.insertion_history, start=1):
+        candidate_idx = int(candidate_idx)
+        chosen_insertion_index = int(chosen_insertion_index)
+        candidate = candidates[candidate_idx]
+        attempts: list[dict[str, Any]] = []
+        for insertion_index in range(len(current_picks) + 1):
+            picks = current_picks.copy()
+            picks.insert(insertion_index, candidate_idx)
+            inserted_hypothesis = detector.replay_hypothesis(picks, shape, t, u, d, e)
+            prefix_hypothesis = detector.replay_hypothesis(current_picks[:insertion_index], shape, t, u, d, e)
+            breakdown = detector.score_breakdown(candidate, prefix_hypothesis, t, u, d, e)
+            suffix_delta = inserted_hypothesis.score - current_hypothesis.score - breakdown.total
+            suffix_rescores: list[dict[str, Any]] = []
+            for prior_position in range(insertion_index, len(current_picks)):
+                suffix_candidate_idx = int(current_picks[prior_position])
+                suffix_candidate = candidates[suffix_candidate_idx]
+                before_prefix = current_picks[:prior_position]
+                after_prefix = picks[: prior_position + 1]
+                before_hypothesis = detector.replay_hypothesis(before_prefix, shape, t, u, d, e)
+                after_hypothesis = detector.replay_hypothesis(after_prefix, shape, t, u, d, e)
+                before_breakdown = detector.score_breakdown(suffix_candidate, before_hypothesis, t, u, d, e)
+                after_breakdown = detector.score_breakdown(suffix_candidate, after_hypothesis, t, u, d, e)
+                suffix_rescores.append(
+                    {
+                        "candidate_idx": suffix_candidate_idx,
+                        "candidate": suffix_candidate,
+                        "before_position": prior_position,
+                        "after_position": prior_position + 1,
+                        "before_breakdown": before_breakdown,
+                        "after_breakdown": after_breakdown,
+                        "delta": after_breakdown.total - before_breakdown.total,
+                    }
+                )
+            top_ok = hypothesis_has_supported_top(inserted_hypothesis, t)
+            duplicate = hypothesis_has_exact_family_duplicate(inserted_hypothesis)
+            if duplicate:
+                reason = "exact_same_family_duplicate"
+            elif not top_ok:
+                reason = "top_border_gate"
+            elif inserted_hypothesis.score - current_hypothesis.score <= 0:
+                reason = "non_positive_gain"
+            else:
+                reason = "would_extend_hypothesis"
+            attempts.append(
+                {
+                    "insertion_index": insertion_index,
+                    "candidate_idx": candidate_idx,
+                    "candidate": candidate,
+                    "picks": picks,
+                    "breakdown": breakdown,
+                    "score": inserted_hypothesis.score,
+                    "net_gain": inserted_hypothesis.score - current_hypothesis.score,
+                    "suffix_delta": suffix_delta,
+                    "suffix_rescores": suffix_rescores,
+                    "top_ok": top_ok,
+                    "duplicate": duplicate,
+                    "reason": reason,
+                    "chosen": insertion_index == chosen_insertion_index,
+                }
+            )
+        races.append(
+            {
+                "discovery_order": discovery_order,
+                "candidate_idx": candidate_idx,
+                "candidate": candidate,
+                "prior_picks": current_picks.copy(),
+                "prior_score": current_hypothesis.score,
+                "chosen_insertion_index": chosen_insertion_index,
+                "attempts": attempts,
+            }
+        )
+        current_picks.insert(chosen_insertion_index, candidate_idx)
+        current_hypothesis = detector.replay_hypothesis(current_picks, shape, t, u, d, e)
+    return races
+
+
+def print_accepted_insertion_races(
+    races: list[dict[str, Any]],
+    crop: Crop,
+    icons: list[detector.IconTemplate],
+    verbose: bool,
+    show_suffix_rescore: bool,
+) -> None:
+    """Print insertion alternatives for candidates accepted into the final hypothesis."""
+
+    if not races:
+        print("accepted_insertion_races: none", flush=True)
+        return
+
+    print("accepted_insertion_races:", flush=True)
+    for race in races:
+        candidate_idx = int(race["candidate_idx"])
+        candidate = race["candidate"]
+        print(
+            f"  discovery {race['discovery_order']}: {format_candidate_reference(candidate_idx, candidate, crop, icons)} "
+            f"prior_picks={race['prior_picks']} prior_score={race['prior_score']:.3f} "
+            f"chosen_inserted_at={race['chosen_insertion_index']}",
+            flush=True,
+        )
+        for attempt in race["attempts"]:
+            marker = " chosen" if attempt["chosen"] else ""
+            breakdown = attempt["breakdown"]
+            print(
+                f"    insert_at={attempt['insertion_index']}{marker}: picks={attempt['picks']} "
+                f"score={attempt['score']:.3f} net_gain={attempt['net_gain']:.3f} "
+                f"candidate_marginal={breakdown.total:.3f} suffix_delta={attempt['suffix_delta']:.3f} "
+                f"reason={attempt['reason']} top_ok={attempt['top_ok']} duplicate={attempt['duplicate']} "
+                f"terms=({score_terms_summary(breakdown)})",
+                flush=True,
+            )
+            if verbose:
+                print(
+                    f"      candidate formula = {marginal_score_formula(breakdown)}",
+                    flush=True,
+                )
+            if show_suffix_rescore and attempt["suffix_rescores"]:
+                print("      suffix_rescore:", flush=True)
+                for rescore in attempt["suffix_rescores"]:
+                    suffix_candidate_idx = int(rescore["candidate_idx"])
+                    suffix_candidate = rescore["candidate"]
+                    before_breakdown = rescore["before_breakdown"]
+                    after_breakdown = rescore["after_breakdown"]
+                    print(
+                        f"        {format_candidate_reference(suffix_candidate_idx, suffix_candidate, crop, icons)} "
+                        f"before_pos={rescore['before_position']} after_pos={rescore['after_position']} "
+                        f"before={before_breakdown.total:.3f} after={after_breakdown.total:.3f} "
+                        f"delta={rescore['delta']:.3f} "
+                        f"before_terms=({score_terms_summary(before_breakdown)}) "
+                        f"after_terms=({score_terms_summary(after_breakdown)})",
+                        flush=True,
+                    )
+                    if verbose:
+                        print(
+                            f"          before formula = {marginal_score_formula(before_breakdown)}",
+                            flush=True,
+                        )
+                        print(
+                            f"          after formula = {marginal_score_formula(after_breakdown)}",
+                            flush=True,
+                        )
 
 
 def print_candidate_phase_line(
@@ -914,6 +1446,9 @@ def diagnose_blob(
     verbose: bool = False,
     max_verbose: bool = False,
     show_failed_candidate: bool = False,
+    show_failed_candidate_slot_races: bool = False,
+    show_insertion_races: bool = False,
+    show_insertion_suffix_rescore: bool = False,
 ) -> dict[str, Any]:
     """Print detailed score diagnostics for one blob."""
 
@@ -921,9 +1456,10 @@ def diagnose_blob(
     print(json.dumps(result, indent=2), flush=True)
 
     observed = crop.observed.astype(np.float32) / 255.0
-    t, u, d, e, _fvis = build_masked_observation_maps(observed, crop.mask, icons)
+    maps = build_masked_observation_maps(observed, crop.mask, icons)
+    t, u, d, e = maps.t, maps.u, maps.d, maps.e
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, t, u, d, e, center_search_mask)
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
     print(f"candidate_count={len(candidates)} searched_candidate_count={len(searched_candidates)}", flush=True)
@@ -951,9 +1487,10 @@ def diagnose_blob(
 
     hypotheses = run_blob_beam_search(searched_candidates, observed.shape[:2], t, u, d, e)
     best_hypothesis = hypotheses[0] if hypotheses else None
+    needs_failed_candidate = show_failed_candidate or show_failed_candidate_slot_races
     final_next_attempt = (
         LAST_GROWTH_ATTEMPTS.get(tuple(best_hypothesis.picks))
-        if show_failed_candidate and best_hypothesis is not None
+        if needs_failed_candidate and best_hypothesis is not None
         else None
     )
     final_next_candidate_idx = int(final_next_attempt["candidate_idx"]) if final_next_attempt is not None else None
@@ -1000,6 +1537,18 @@ def diagnose_blob(
                 flush=True,
             )
 
+    if show_insertion_races:
+        insertion_races = accepted_insertion_race_attempts(
+            best_hypothesis,
+            searched_candidates,
+            observed.shape[:2],
+            t,
+            u,
+            d,
+            e,
+        )
+        print_accepted_insertion_races(insertion_races, crop, icons, verbose, show_insertion_suffix_rescore)
+
     hyp = detector.Hypothesis(
         picks=[],
         insertion_history=[],
@@ -1034,7 +1583,33 @@ def diagnose_blob(
         if final_next_attempt is None:
             print("final_next_candidate: none", flush=True)
         else:
-            print_final_next_candidate_attempt(final_next_attempt, crop, icons, t, verbose)
+            replacement_attempt = final_next_replacement_attempt(
+                best_hypothesis,
+                final_next_attempt,
+                searched_candidates,
+                observed.shape[:2],
+                t,
+                u,
+                d,
+                e,
+            )
+            print_final_next_candidate_attempt(final_next_attempt, replacement_attempt, crop, icons, t, verbose)
+
+    if show_failed_candidate_slot_races:
+        if final_next_attempt is None:
+            print("failed_candidate_slot_races: none", flush=True)
+        else:
+            slot_races = final_next_slot_race_attempts(
+                best_hypothesis,
+                final_next_attempt,
+                searched_candidates,
+                observed.shape[:2],
+                t,
+                u,
+                d,
+                e,
+            )
+            print_final_next_slot_races(slot_races, crop, icons, verbose)
 
     print(
         f"evidence pixels: blob={int(np.count_nonzero(crop.mask))} "
@@ -1053,17 +1628,18 @@ def write_blob_debug_stack(
     """Write a detect_overlapping_map_icons-style debug stack for one blob."""
 
     observed = crop.observed.astype(np.float32) / 255.0
-    t, u, d, e, _fvis = build_masked_observation_maps(observed, crop.mask, icons)
+    maps = build_masked_observation_maps(observed, crop.mask, icons)
+    t, u, d, e = maps.t, maps.u, maps.d, maps.e
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, t, u, d, e, center_search_mask)
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
 
     panels = [
         detector.as_panel(observed, f"Blob {blob.blob_id} Original Crop"),
         detector.mask_panel((crop.mask.astype(np.uint8) * 255), f"Blob {blob.blob_id} Foreground Mask"),
-        detector.mask_panel(t, f"T: Top Border color distance <= {TOP_BLACK_DISTANCE:.0f}"),
-        detector.mask_panel(u, f"U: Fill-over-border color distance <= {FILL_MATCH_DISTANCE:.0f}"),
+        detector.mask_panel(t, f"T: Team-selected top evidence union (C<={COLONIAL_TOP_BLACK_DISTANCE:.0f}, W<={WARDEN_TOP_BLACK_DISTANCE:.0f})"),
+        detector.mask_panel(u, f"U: Team-selected under-fill union (C<={COLONIAL_FILL_MATCH_DISTANCE:.0f}, W<={WARDEN_FILL_MATCH_DISTANCE:.0f})"),
         detector.mask_panel(np.clip(d / SAT, 0.0, 1.0), "D: Capped Fill Evidence"),
     ]
 
@@ -1074,11 +1650,12 @@ def write_blob_debug_stack(
             best_hypothesis = hypotheses[0]
             comparison_observed = observed_for_verification(observed, crop.mask)
             bg = detector.background_median_bgr(observed)
+            alpha_draw_order = list(reversed(best_hypothesis.picks))
             best_render, _border_weight = detector.composite_icons(
                 observed.shape[:2],
                 icons,
                 best_hypothesis.picks,
-                best_hypothesis.picks,
+                alpha_draw_order,
                 bg,
             )
             err_map = np.linalg.norm(best_render - observed, axis=2)
@@ -1248,12 +1825,14 @@ def draw_annotations(
     icons: list[detector.IconTemplate],
     blob_mask: np.ndarray,
     hud_mask: np.ndarray,
+    removed_foreground_mask: np.ndarray,
 ) -> np.ndarray:
     """Overlay masks, blob labels, and detected template borders."""
 
     clean_blob_mask = blob_mask & ~hud_mask
     background_mask = ~clean_blob_mask & ~hud_mask
     out = overlay_mask(base_bgr, background_mask, (0, 0, 0), 0.45)
+    out = overlay_mask(out, removed_foreground_mask & background_mask, (0, 0, 0), 0.35)
     out = overlay_mask(out, hud_mask, (0, 0, 0), 0.70)
     icons_by_name = {icon.name: icon for icon in icons}
     for blob in blobs:
@@ -1300,6 +1879,19 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="HUD mask path. Defaults to '<input_stem>_hud_mask.png' when present.",
     )
+    parser.add_argument(
+        "--removed-foreground-mask",
+        type=Path,
+        help=(
+            "Removed-foreground debug mask path. Defaults to '<input_stem>_removed_foreground_mask.png' "
+            "when present; gray pixels are darkened in the annotated output image."
+        ),
+    )
+    parser.add_argument(
+        "--no-detection",
+        action="store_true",
+        help="Only render the mask/blob/HUD debug overlay; skip template matching.",
+    )
     parser.add_argument("--blob-id", type=int, help="Only run detection on one 4-connected blob label.")
     parser.add_argument("--diagnose", action="store_true", help="Print detailed diagnostics for one --blob-id.")
     parser.add_argument(
@@ -1316,6 +1908,30 @@ def parse_args() -> argparse.Namespace:
         "--show-failed-candidate-score",
         action="store_true",
         help="With --diagnose, print score data for the best candidate that failed to extend the final hypothesis.",
+    )
+    parser.add_argument(
+        "--show-failed-candidate-slot-races",
+        action="store_true",
+        help=(
+            "With --diagnose, print replacement races between the final failed candidate and each accepted pick, "
+            "plus the best next continuation after each replacement."
+        ),
+    )
+    parser.add_argument(
+        "--show-insertion-races",
+        action="store_true",
+        help=(
+            "With --diagnose, print every possible insertion slot for each accepted discovery, including total "
+            "net gain after suffix picks are rescored."
+        ),
+    )
+    parser.add_argument(
+        "--show-insertion-suffix-rescore",
+        action="store_true",
+        help=(
+            "With --diagnose, include before/after marginal score terms for suffix picks damaged or helped by "
+            "each insertion-race alternative. Implies --show-insertion-races."
+        ),
     )
     parser.add_argument(
         "--debug-stack",
@@ -1365,6 +1981,11 @@ def main() -> None:
     output_label = normalize_output_label(args.output_label)
     icon_mask_path = args.icon_mask if args.icon_mask is not None else default_icon_mask_path(input_path)
     hud_mask_path = args.hud_mask if args.hud_mask is not None else default_hud_mask_path(input_path)
+    removed_foreground_mask_path = (
+        args.removed_foreground_mask
+        if args.removed_foreground_mask is not None
+        else default_removed_foreground_mask_path(input_path)
+    )
     if args.output_json is not None:
         output_json_path = args.output_json
     elif args.diagnose and args.blob_id is not None:
@@ -1380,20 +2001,61 @@ def main() -> None:
     )
     setup_terminal_log(log_path)
 
-    if args.reprocess_map_icons:
+    if args.no_detection and args.diagnose:
+        raise ValueError("--no-detection cannot be combined with --diagnose")
+
+    if args.reprocess_map_icons and not args.no_detection:
         from process_map_icons import process_map_icons
 
         process_map_icons()
     if args.max_verbose:
         args.verbose = True
+    if args.show_failed_candidate_slot_races:
+        args.show_failed_candidate_score = True
+    if args.show_insertion_suffix_rescore:
+        args.show_insertion_races = True
 
     base_bgr = load_observed_u8(input_path)
     icon_mask, used_mask_path = load_icon_mask(icon_mask_path, base_bgr.shape[:2])
     hud_mask, used_hud_mask_path = load_optional_mask(hud_mask_path, base_bgr.shape[:2])
+    removed_foreground_mask, used_removed_foreground_mask_path = load_removed_foreground_mask(
+        removed_foreground_mask_path,
+        base_bgr.shape[:2],
+    )
     icon_mask &= ~hud_mask
+    removed_foreground_mask &= ~hud_mask & ~icon_mask
+    blobs = label_blobs(icon_mask, args.blob_id)
+
+    if args.no_detection:
+        blob_results = [no_detection_blob_result(blob) for blob in blobs]
+        payload = {
+            "input": str(input_path),
+            "icon_mask": used_mask_path,
+            "hud_mask": used_hud_mask_path,
+            "removed_foreground_mask": used_removed_foreground_mask_path,
+            "connectivity": 4,
+            "blob_id_filter": args.blob_id,
+            "output_label": output_label,
+            "no_detection": True,
+            "workers": 0,
+            "blob_count": len(blob_results),
+            "detection_count": 0,
+            "detections": [],
+            "blobs": blob_results,
+        }
+        write_json(output_json_path, payload)
+
+        annotated = draw_annotations(base_bgr, blob_results, [], icon_mask, hud_mask, removed_foreground_mask)
+        output_image_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(output_image_path), annotated)
+
+        print(f"Wrote: {output_json_path}")
+        print(f"Wrote: {output_image_path}")
+        print(f"Rendered blobs without detection: {len(blob_results)}")
+        return
+
     icons = detector.load_processed_icon_templates()
     padding = max_template_padding(icons)
-    blobs = label_blobs(icon_mask, args.blob_id)
 
     if args.diagnose:
         if args.blob_id is None:
@@ -1410,11 +2072,15 @@ def main() -> None:
             verbose=args.verbose,
             max_verbose=args.max_verbose,
             show_failed_candidate=args.show_failed_candidate_score,
+            show_failed_candidate_slot_races=args.show_failed_candidate_slot_races,
+            show_insertion_races=args.show_insertion_races,
+            show_insertion_suffix_rescore=args.show_insertion_suffix_rescore,
         )
         payload = {
             "input": str(input_path),
             "icon_mask": used_mask_path,
             "hud_mask": used_hud_mask_path,
+            "removed_foreground_mask": used_removed_foreground_mask_path,
             "connectivity": 4,
             "diagnose": True,
             "blob_id_filter": args.blob_id,
@@ -1475,6 +2141,7 @@ def main() -> None:
         "input": str(input_path),
         "icon_mask": used_mask_path,
         "hud_mask": used_hud_mask_path,
+        "removed_foreground_mask": used_removed_foreground_mask_path,
         "connectivity": 4,
         "blob_id_filter": args.blob_id,
         "output_label": output_label,
@@ -1486,7 +2153,7 @@ def main() -> None:
     }
     write_json(output_json_path, payload)
 
-    annotated = draw_annotations(base_bgr, blob_results, icons, icon_mask, hud_mask)
+    annotated = draw_annotations(base_bgr, blob_results, icons, icon_mask, hud_mask, removed_foreground_mask)
     output_image_path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(output_image_path), annotated)
 

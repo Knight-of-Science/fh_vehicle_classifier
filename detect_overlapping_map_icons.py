@@ -163,6 +163,10 @@ class Candidate:
     visible_mask: np.ndarray
     high_alpha_mask: np.ndarray
     static_score: float
+    team: str = "unknown"
+    team_bgr: tuple[int, int, int] = (0, 0, 255)
+    t_map: np.ndarray | None = None
+    u_map: np.ndarray | None = None
 
 
 @dataclass
@@ -479,8 +483,12 @@ def fill_over_border_evidence(
     in_blob: np.ndarray,
     t: np.ndarray,
     dist_black: np.ndarray,
+    max_distance: float | None = None,
 ) -> np.ndarray:
     """Build fill-over-border evidence from the closest team-color expectation."""
+
+    if max_distance is None:
+        max_distance = FILL_MATCH_DISTANCE
 
     best_dist_u = np.full(observed.shape[:2], np.inf, dtype=np.float32)
     for icon in icons:
@@ -490,17 +498,24 @@ def fill_over_border_evidence(
         best_dist_u = np.minimum(best_dist_u, dist_u.astype(np.float32))
 
     return (
-        (best_dist_u <= FILL_MATCH_DISTANCE)
+        (best_dist_u <= max_distance)
         & (best_dist_u < dist_black)
         & in_blob
         & (t <= 0)
     ).astype(np.float32)
 
 
-def top_border_evidence_from_black_distance(dist_black: np.ndarray, in_blob: np.ndarray) -> np.ndarray:
+def top_border_evidence_from_black_distance(
+    dist_black: np.ndarray,
+    in_blob: np.ndarray,
+    max_distance: float | None = None,
+) -> np.ndarray:
     """Build slightly anti-aliased top-border evidence from dark foreground pixels."""
 
-    hard_t = ((dist_black <= TOP_BLACK_DISTANCE) & in_blob).astype(np.float32)
+    if max_distance is None:
+        max_distance = TOP_BLACK_DISTANCE
+
+    hard_t = ((dist_black <= max_distance) & in_blob).astype(np.float32)
     soft_t = cv2.GaussianBlur(hard_t, (3, 3), 0)
     return np.clip(np.maximum(hard_t, soft_t * 0.50) * in_blob.astype(np.float32), 0.0, 1.0)
 
@@ -620,6 +635,7 @@ def score_static(c: Candidate, t: np.ndarray, u: np.ndarray, d: np.ndarray, e: n
     @return Static score for candidate preselection.
     """
 
+    t, u = candidate_evidence_maps(c, t, u)
     sl = np.s_[c.y0:c.y1, c.x0:c.x1]
     t_roi, u_roi, d_roi, e_roi = t[sl], u[sl], d[sl], e[sl]
 
@@ -648,6 +664,14 @@ def score_static(c: Candidate, t: np.ndarray, u: np.ndarray, d: np.ndarray, e: n
         - fill_empty_weight * pen_fill_empty
         - border_over_u_weight * pen_border_over_u
     )
+
+
+def candidate_evidence_maps(c: Candidate, t: np.ndarray, u: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return the evidence maps selected for a candidate, falling back to global maps."""
+
+    t_map = c.t_map if c.t_map is not None else t
+    u_map = c.u_map if c.u_map is not None else u
+    return t_map, u_map
 
 
 def nms_candidates(cands: list[Candidate], radius: int) -> list[Candidate]:
@@ -719,6 +743,7 @@ def score_breakdown(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d
     @return Full marginal score breakdown and debug maps.
     """
 
+    t, u = candidate_evidence_maps(c, t, u)
     sl = np.s_[c.y0:c.y1, c.x0:c.x1]
     t_roi, u_roi, d_roi, e_roi = t[sl], u[sl], d[sl], e[sl]
     fill_count = h.fill_count[sl]
