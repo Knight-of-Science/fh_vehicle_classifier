@@ -165,6 +165,7 @@ class Candidate:
     static_score: float
     team: str = "unknown"
     team_bgr: tuple[int, int, int] = (0, 0, 255)
+    family: str = "unknown"
     t_map: np.ndarray | None = None
     u_map: np.ndarray | None = None
 
@@ -227,6 +228,30 @@ def load_observed(path: Path) -> np.ndarray:
     if bgr is None:
         raise FileNotFoundError(path)
     return bgr.astype(np.float32) / 255.0
+
+
+def icon_family_from_name(icon_name: str) -> str:
+    """Return a normalized icon family name from a processed template stem."""
+
+    name = icon_name
+    if len(name) >= 2 and name[1] == "-":
+        name = name[2:]
+    if name.endswith("-act"):
+        name = name[:-4]
+    name = name.lower()
+    if name.startswith("triang"):
+        return "triangle"
+    if name.startswith("dot"):
+        return "dot"
+    if name.startswith("shield"):
+        return "shield"
+    if name.startswith("diamond"):
+        return "diamond"
+    if name.startswith("medical"):
+        return "medical"
+    if name.startswith("square"):
+        return "square"
+    return name or "unknown"
 
 
 def weighted_average(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -721,6 +746,7 @@ def generate_candidates(
                 if c is None:
                     continue
                 c.icon_idx = icon_idx
+                c.family = icon_family_from_name(icon.name)
                 c.static_score = score_static(c, t, u, d, e)
                 if c.static_score > 0:
                     icon_cands.append(c)
@@ -883,6 +909,9 @@ def marginal_score(c: Candidate, h: Hypothesis, t: np.ndarray, u: np.ndarray, d:
 def same_template_family(a: Candidate, b: Candidate) -> bool:
     """Return true for same-shape alternatives such as C-dot/W-dot or C-triang/W-triang."""
 
+    if a.family != "unknown" and b.family != "unknown":
+        return a.family == b.family
+
     a_visible = float(np.sum(a.visible_mask))
     b_visible = float(np.sum(b.visible_mask))
     if a_visible <= MASK_EPS or b_visible <= MASK_EPS:
@@ -893,6 +922,8 @@ def same_template_family(a: Candidate, b: Candidate) -> bool:
 def is_vehicle_family_candidate(candidate: Candidate) -> bool:
     """Classify a template family by visible area; triangles are substantially larger than dots."""
 
+    if candidate.family != "unknown":
+        return candidate.family == "triangle"
     return float(np.sum(candidate.visible_mask)) > 900.0
 
 

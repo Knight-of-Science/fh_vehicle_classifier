@@ -5,6 +5,7 @@ import os
 import json
 import atexit
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,9 +32,20 @@ MAX_BLOB_CROP_PIXELS = 120_000
 MAX_CANDIDATES_PER_BLOB = 32
 MAX_BLOB_BEAM_WIDTH = 8
 MIN_TOP_ICON_BORDER_COVERAGE = 0.40
+MIN_TOP_BORDER_GATE_COVERAGE = 0.28
+ORANGE_ICON_FAMILIES = {"shield", "diamond", "medical"}
+TOP_BORDER_LABEL_BY_FAMILY = {
+    "triangle": "Triangle",
+    "dot": "Dot",
+    "square": "Square",
+    "shield": "Shield",
+    "diamond": "Diamond",
+    "medical": "Medical",
+}
 WORKER_BASE_BGR: np.ndarray | None = None
 WORKER_ICONS: list[detector.IconTemplate] | None = None
 WORKER_PADDING: int | None = None
+WORKER_PROFILING = False
 LAST_GROWTH_ATTEMPTS: dict[tuple[int, ...], dict[str, Any]] = {}
 
 
@@ -102,6 +114,7 @@ class ObservationMaps:
     fvis: np.ndarray
     t_by_team: dict[str, np.ndarray]
     u_by_team: dict[str, np.ndarray]
+    top_gate_by_key: dict[str, np.ndarray]
 
 
 def default_icon_mask_path(input_path: Path) -> Path:
@@ -190,6 +203,20 @@ def setup_terminal_log(log_path: Path) -> None:
     sys.stderr = TerminalLogTee(sys.stderr, log_file)
     atexit.register(log_file.close)
     print(f"Logging to: {log_path}", flush=True)
+
+
+def rounded_seconds(seconds: float) -> float:
+    """Round elapsed seconds for compact, stable JSON profiling output."""
+
+    return round(float(seconds), 6)
+
+
+def add_profile_timing(profile: dict[str, Any] | None, key: str, seconds: float) -> None:
+    """Accumulate a timing value in a profiling dictionary when profiling is enabled."""
+
+    if profile is None:
+        return
+    profile[key] = rounded_seconds(float(profile.get(key, 0.0)) + seconds)
 
 
 def load_observed_u8(path: Path) -> np.ndarray:
@@ -297,7 +324,54 @@ def template_team_from_name(icon_name: str) -> str:
         return "warden"
     if icon_name.startswith("C-"):
         return "colonial"
+    if icon_name.startswith("O-"):
+        return "orange"
     return "unknown"
+
+
+def icon_family(icon_name: str) -> str:
+    """Return the normalized icon family for a processed template name."""
+
+    return detector.icon_family_from_name(icon_name)
+
+
+def icon_family_label(family: str) -> str:
+    """Return the user-facing family label used in top-border gate names."""
+
+    return TOP_BORDER_LABEL_BY_FAMILY.get(family, family.capitalize())
+
+
+def top_border_gate_key(family: str, team: str) -> str:
+    """Return the pre-sweep top-border gate name for one family/team state."""
+
+    prefix = "Orange" if team == "orange" else "Normal"
+    return f"{prefix}_{icon_family_label(family)}"
+
+
+def icon_allows_orange(icon_name: str) -> bool:
+    """Return whether a template family may appear with the orange warning tint."""
+
+    return icon_family(icon_name) in ORANGE_ICON_FAMILIES
+
+
+def orange_color_evidence(observed: np.ndarray, in_blob: np.ndarray) -> np.ndarray:
+    """Build soft evidence for orange damage-warning border/fill pixels."""
+
+    observed_u8 = np.clip(observed * 255.0, 0, 255).astype(np.uint8)
+    hsv = cv2.cvtColor(observed_u8, cv2.COLOR_BGR2HSV)
+    bgr = observed_u8.astype(np.int16)
+    b = bgr[:, :, 0]
+    g = bgr[:, :, 1]
+    r = bgr[:, :, 2]
+    hue = hsv[:, :, 0]
+    sat = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    orange_hue = (hue >= 3) & (hue <= 35)
+    orange_rgb = (r >= g + 8) & (g >= b + 6) & (r >= b + 28)
+    hard = orange_hue & orange_rgb & (sat >= 24) & (value >= 35) & in_blob
+    hard_f = hard.astype(np.float32)
+    soft = cv2.GaussianBlur(hard_f, (3, 3), 0)
+    return np.clip(np.maximum(hard_f, soft * 0.50) * in_blob.astype(np.float32), 0.0, 1.0)
 
 
 def build_masked_observation_maps(
@@ -312,21 +386,17 @@ def build_masked_observation_maps(
     dist_black = np.linalg.norm(observed, axis=2) * 255.0
     colonial_icons = [icon for icon in icons if template_team_from_name(icon.name) == "colonial"]
     warden_icons = [icon for icon in icons if template_team_from_name(icon.name) == "warden"]
-    t_colonial = detector.top_border_evidence_from_black_distance(
-        dist_black,
-        in_blob,
-        COLONIAL_TOP_BLACK_DISTANCE,
-    )
-    t_warden = detector.top_border_evidence_from_black_distance(
+    t_normal = detector.top_border_evidence_from_black_distance(
         dist_black,
         in_blob,
         WARDEN_TOP_BLACK_DISTANCE,
     )
+    t_orange = orange_color_evidence(observed, in_blob)
     u_colonial = detector.fill_over_border_evidence(
         observed,
         colonial_icons or icons,
         in_blob,
-        t_colonial,
+        t_normal,
         dist_black,
         COLONIAL_FILL_MATCH_DISTANCE,
     )
@@ -334,12 +404,13 @@ def build_masked_observation_maps(
         observed,
         warden_icons or icons,
         in_blob,
-        t_warden,
+        t_normal,
         dist_black,
         WARDEN_FILL_MATCH_DISTANCE,
     )
-    t = np.maximum(t_colonial, t_warden)
-    u = np.maximum(u_colonial, u_warden)
+    u_orange = np.zeros_like(t_orange, dtype=np.float32)
+    t = np.maximum(t_normal, t_orange)
+    u = np.maximum(np.maximum(u_colonial, u_warden), u_orange)
     d = np.zeros_like(gray_u8, dtype=np.float32)
 
     blob_u8 = in_blob.astype(np.uint8)
@@ -363,8 +434,24 @@ def build_masked_observation_maps(
         d=d,
         e=e,
         fvis=fvis,
-        t_by_team={"colonial": t_colonial, "warden": t_warden, "unknown": t},
-        u_by_team={"colonial": u_colonial, "warden": u_warden, "unknown": u},
+        t_by_team={
+            "colonial": t_normal,
+            "warden": t_normal,
+            "orange": t_orange,
+            "normal": t_normal,
+            "unknown": t,
+        },
+        u_by_team={
+            "colonial": u_colonial,
+            "warden": u_warden,
+            "orange": u_orange,
+            "normal": np.maximum(u_colonial, u_warden),
+            "unknown": u,
+        },
+        top_gate_by_key={
+            "normal": t_normal,
+            "orange": t_orange,
+        },
     )
 
 
@@ -381,6 +468,8 @@ def generate_candidates_in_mask(
     observed: np.ndarray,
     maps: ObservationMaps,
     center_mask: np.ndarray,
+    possible_top_keys: dict[str, float] | None = None,
+    profiling: dict[str, Any] | None = None,
 ) -> list[detector.Candidate]:
     """Generate candidates whose centers are inside a current-blob search mask."""
 
@@ -388,17 +477,73 @@ def generate_candidates_in_mask(
     observed_u8 = np.clip(observed * 255.0, 0, 255).astype(np.uint8)
     blob_mask = maps.e <= 0.0
     all_candidates: list[detector.Candidate] = []
+    icon_profiles: list[dict[str, Any]] | None = None
+    if profiling is not None:
+        icon_profiles = []
+        profiling["candidate_icons"] = icon_profiles
     for icon_idx, icon in enumerate(icons):
+        family = icon_family(icon.name)
+        normal_top_key = top_border_gate_key(family, "normal")
+        orange_top_key = top_border_gate_key(family, "orange")
+        icon_profile: dict[str, Any] | None = None
+        icon_start = time.perf_counter()
+        if icon_profiles is not None:
+            icon_profile = {
+                "icon": icon.name,
+                "family": family,
+                "normal_top_key": normal_top_key,
+                "orange_top_key": orange_top_key if family in ORANGE_ICON_FAMILIES else None,
+                "normal_gate_coverage": (
+                    round(float(possible_top_keys.get(normal_top_key, 0.0)), 4)
+                    if possible_top_keys is not None
+                    else None
+                ),
+                "orange_gate_coverage": (
+                    round(float(possible_top_keys.get(orange_top_key, 0.0)), 4)
+                    if possible_top_keys is not None and family in ORANGE_ICON_FAMILIES
+                    else None
+                ),
+                "skipped": False,
+                "centers_checked": 0,
+                "placements": 0,
+                "positive_candidates": 0,
+                "candidates_after_nms": 0,
+                "candidates_kept": 0,
+                "team_counts": {},
+            }
+        if possible_top_keys is not None:
+            has_normal_top = normal_top_key in possible_top_keys
+            has_orange_top = family in ORANGE_ICON_FAMILIES and orange_top_key in possible_top_keys
+            if not has_normal_top and not has_orange_top:
+                if icon_profile is not None:
+                    icon_profile["skipped"] = True
+                    icon_profile["skip_reason"] = "top_border_gate"
+                    icon_profile["seconds"] = rounded_seconds(time.perf_counter() - icon_start)
+                    icon_profiles.append(icon_profile)
+                continue
         icon_candidates: list[detector.Candidate] = []
+        scan_start = time.perf_counter()
         for cy in range(0, height, detector.GRID_STRIDE):
             for cx in range(0, width, detector.GRID_STRIDE):
                 if not center_mask[cy, cx]:
                     continue
+                if icon_profile is not None:
+                    icon_profile["centers_checked"] += 1
                 candidate = detector.placement_for_center(icon, cx, cy, width, height)
                 if candidate is None:
                     continue
+                if icon_profile is not None:
+                    icon_profile["placements"] += 1
                 candidate.icon_idx = icon_idx
+                candidate.family = family
                 team, team_bgr = detect_team_for_candidate(observed_u8, blob_mask, candidate)
+                if team == "orange":
+                    if family not in ORANGE_ICON_FAMILIES:
+                        continue
+                    if possible_top_keys is not None and orange_top_key not in possible_top_keys:
+                        continue
+                elif possible_top_keys is not None and normal_top_key not in possible_top_keys:
+                    continue
                 if team == "unknown":
                     team = template_team_from_name(icon.name)
                 candidate.team = team
@@ -408,10 +553,27 @@ def generate_candidates_in_mask(
                 candidate.static_score = detector.score_static(candidate, maps.t, maps.u, maps.d, maps.e)
                 if candidate.static_score > 0:
                     icon_candidates.append(candidate)
+                    if icon_profile is not None:
+                        icon_profile["positive_candidates"] += 1
+                        team_counts = icon_profile["team_counts"]
+                        team_counts[team] = int(team_counts.get(team, 0)) + 1
+        scan_seconds = time.perf_counter() - scan_start
+        rank_start = time.perf_counter()
         icon_candidates.sort(key=lambda item: item.static_score, reverse=True)
         icon_candidates = detector.nms_candidates(icon_candidates[: detector.STATIC_TOP_N * 2], detector.NMS_RADIUS)
+        after_nms_count = len(icon_candidates)
         all_candidates.extend(icon_candidates[: detector.STATIC_TOP_N])
+        rank_seconds = time.perf_counter() - rank_start
+        if icon_profile is not None:
+            icon_profile["candidates_after_nms"] = after_nms_count
+            icon_profile["candidates_kept"] = min(after_nms_count, detector.STATIC_TOP_N)
+            icon_profile["scan_seconds"] = rounded_seconds(scan_seconds)
+            icon_profile["rank_nms_seconds"] = rounded_seconds(rank_seconds)
+            icon_profile["seconds"] = rounded_seconds(time.perf_counter() - icon_start)
+            icon_profiles.append(icon_profile)
+    final_rank_start = time.perf_counter()
     all_candidates.sort(key=lambda item: item.static_score, reverse=True)
+    add_profile_timing(profiling, "candidate_final_sort_seconds", time.perf_counter() - final_rank_start)
     return all_candidates
 
 
@@ -426,6 +588,60 @@ def top_border_coverage(candidate: detector.Candidate, t: np.ndarray) -> float:
     sl = np.s_[candidate.y0 : candidate.y1, candidate.x0 : candidate.x1]
     supported = float(np.sum(t[sl] * candidate.border_mask))
     return supported / border_total
+
+
+def best_top_gate_coverage(
+    icon: detector.IconTemplate,
+    top_map: np.ndarray,
+    center_mask: np.ndarray,
+) -> float:
+    """Return the best top-border support for a template family in a blob crop."""
+
+    height, width = top_map.shape
+    best = 0.0
+    for cy in range(0, height, detector.GRID_STRIDE):
+        for cx in range(0, width, detector.GRID_STRIDE):
+            if not center_mask[cy, cx]:
+                continue
+            candidate = detector.placement_for_center(icon, cx, cy, width, height)
+            if candidate is None:
+                continue
+            coverage = top_border_coverage(candidate, top_map)
+            if coverage > best:
+                best = coverage
+                if best >= MIN_TOP_BORDER_GATE_COVERAGE:
+                    return best
+    return best
+
+
+def possible_top_border_keys(
+    icons: list[detector.IconTemplate],
+    maps: ObservationMaps,
+    center_mask: np.ndarray,
+) -> dict[str, float]:
+    """Compute the top-border family/team states worth scanning in a blob crop."""
+
+    representative_by_family: dict[str, detector.IconTemplate] = {}
+    for icon in icons:
+        family = icon_family(icon.name)
+        representative_by_family.setdefault(family, icon)
+
+    possible: dict[str, float] = {}
+    normal_top_map = maps.top_gate_by_key["normal"]
+    orange_top_map = maps.top_gate_by_key["orange"]
+    for family, icon in representative_by_family.items():
+        if family not in TOP_BORDER_LABEL_BY_FAMILY:
+            continue
+        normal_key = top_border_gate_key(family, "normal")
+        normal_coverage = best_top_gate_coverage(icon, normal_top_map, center_mask)
+        if normal_coverage >= MIN_TOP_BORDER_GATE_COVERAGE:
+            possible[normal_key] = float(normal_coverage)
+        if family in ORANGE_ICON_FAMILIES:
+            orange_key = top_border_gate_key(family, "orange")
+            orange_coverage = best_top_gate_coverage(icon, orange_top_map, center_mask)
+            if orange_coverage >= MIN_TOP_BORDER_GATE_COVERAGE:
+                possible[orange_key] = float(orange_coverage)
+    return possible
 
 
 def hypothesis_has_supported_top(hypothesis: detector.Hypothesis, t: np.ndarray) -> bool:
@@ -640,10 +856,13 @@ def observed_for_verification(observed: np.ndarray, blob_mask: np.ndarray) -> np
 def icon_kind(icon_name: str) -> str:
     """Convert a processed template name into the output class name."""
 
-    if icon_name.startswith(("C-dot", "W-dot")):
+    family = icon_family(icon_name)
+    if family == "dot":
         return "infantry"
-    if icon_name.startswith(("C-triang", "W-triang")):
+    if family == "triangle":
         return "vehicle"
+    if family in {"shield", "diamond", "medical", "square"}:
+        return family
     return "unknown"
 
 
@@ -653,6 +872,7 @@ def team_corrected_template_name(icon_name: str, team: str) -> str:
     prefix_by_team = {
         "colonial": "C",
         "warden": "W",
+        "orange": "O",
     }
     prefix = prefix_by_team.get(team)
     if prefix is None or len(icon_name) < 2 or icon_name[1] != "-":
@@ -676,6 +896,8 @@ def classify_team_from_bgr(bgr: np.ndarray) -> tuple[str, tuple[int, int, int]]:
     b, g, r = (float(value) for value in mean_bgr)
     tint = tuple(int(value) for value in np.clip(mean_bgr, 0, 255))
 
+    if r >= g + 8 and g >= b + 6 and r >= b + 28:
+        return "orange", tint
     if b > g + 10 and b > r + 18:
         return "warden", tint
     if g >= b - 6 and g >= r - 2:
@@ -701,12 +923,36 @@ def detect_team_for_candidate(
     return classify_team_from_bgr(roi[fill_pixels].astype(np.float32))
 
 
-def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> dict[str, Any]:
+def detect_blob(
+    blob: Blob,
+    crop: Crop,
+    icons: list[detector.IconTemplate],
+    profiling: bool = False,
+) -> dict[str, Any]:
     """Run the overlapping-icon detector on one isolated blob crop."""
+
+    profile: dict[str, Any] | None = None
+    blob_start = time.perf_counter()
+    if profiling:
+        profile = {
+            "blob_id": blob.blob_id,
+            "area": blob.area,
+            "crop_pixels": int(crop.observed.shape[0] * crop.observed.shape[1]),
+        }
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        if profile is not None:
+            profile["candidate_count"] = int(result.get("candidate_count", 0))
+            profile["searched_candidate_count"] = int(result.get("searched_candidate_count", 0))
+            profile["detection_count"] = len(result.get("detections", []))
+            profile["status"] = result.get("status")
+            profile["total_seconds"] = rounded_seconds(time.perf_counter() - blob_start)
+            result["profile"] = profile
+        return result
 
     crop_pixels = int(crop.observed.shape[0] * crop.observed.shape[1])
     if crop_pixels > MAX_BLOB_CROP_PIXELS:
-        return {
+        return finish({
             "blob_id": blob.blob_id,
             "bbox": {"x": blob.x, "y": blob.y, "w": blob.w, "h": blob.h},
             "area": blob.area,
@@ -716,14 +962,30 @@ def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> d
             "score": 0.0,
             "status": "skipped_large_crop",
             "detections": [],
-        }
+        })
 
+    phase_start = time.perf_counter()
     observed = crop.observed.astype(np.float32) / 255.0
+    add_profile_timing(profile, "input_prepare_seconds", time.perf_counter() - phase_start)
+
+    phase_start = time.perf_counter()
     maps = build_masked_observation_maps(observed, crop.mask, icons)
+    add_profile_timing(profile, "build_maps_seconds", time.perf_counter() - phase_start)
     t, u, d, e = maps.t, maps.u, maps.d, maps.e
 
+    phase_start = time.perf_counter()
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
+    add_profile_timing(profile, "center_mask_seconds", time.perf_counter() - phase_start)
+
+    phase_start = time.perf_counter()
+    top_keys = possible_top_border_keys(icons, maps, center_search_mask)
+    add_profile_timing(profile, "top_gate_seconds", time.perf_counter() - phase_start)
+
+    phase_start = time.perf_counter()
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask, top_keys, profile)
+    add_profile_timing(profile, "candidate_generation_seconds", time.perf_counter() - phase_start)
+
+    phase_start = time.perf_counter()
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
     result: dict[str, Any] = {
@@ -733,30 +995,40 @@ def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> d
         "crop": {"x": crop.x, "y": crop.y, "w": int(crop.observed.shape[1]), "h": int(crop.observed.shape[0])},
         "candidate_count": len(candidates),
         "searched_candidate_count": len(searched_candidates),
+        "top_border_keys": sorted(top_keys),
+        "top_border_key_coverage": {key: round(value, 4) for key, value in sorted(top_keys.items())},
         "score": 0.0,
         "detections": [],
     }
+    add_profile_timing(profile, "result_setup_seconds", time.perf_counter() - phase_start)
     if not searched_candidates:
         result["status"] = "no_candidates"
-        return result
+        return finish(result)
 
+    phase_start = time.perf_counter()
     hypotheses = run_blob_beam_search(searched_candidates, observed.shape[:2], t, u, d, e)
+    add_profile_timing(profile, "beam_search_seconds", time.perf_counter() - phase_start)
     if not hypotheses or not hypotheses[0].picks:
         result["status"] = "no_detections"
-        return result
+        return finish(result)
 
     best_hypothesis = hypotheses[0]
 
+    phase_start = time.perf_counter()
     result["score"] = float(best_hypothesis.score)
     result["status"] = "detected" if best_hypothesis.picks else "no_detections"
     for order, candidate_idx in enumerate(best_hypothesis.picks, start=1):
         candidate = searched_candidates[candidate_idx]
         icon_name = icons[candidate.icon_idx].name
+        family = icon_family(icon_name)
         team, team_bgr = detect_team_for_candidate(crop.observed, crop.mask, candidate)
+        if team == "orange" and family not in ORANGE_ICON_FAMILIES:
+            team = "unknown"
         result["detections"].append(
             {
                 "order": order,
                 "kind": icon_kind(icon_name),
+                "family": family,
                 "template": icon_name,
                 "team": team,
                 "team_bgr": list(team_bgr),
@@ -767,7 +1039,8 @@ def detect_blob(blob: Blob, crop: Crop, icons: list[detector.IconTemplate]) -> d
                 "static_score": float(candidate.static_score),
             }
         )
-    return result
+    add_profile_timing(profile, "detection_output_seconds", time.perf_counter() - phase_start)
+    return finish(result)
 
 
 def no_detection_blob_result(blob: Blob) -> dict[str, Any]:
@@ -1459,9 +1732,15 @@ def diagnose_blob(
     maps = build_masked_observation_maps(observed, crop.mask, icons)
     t, u, d, e = maps.t, maps.u, maps.d, maps.e
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
+    top_keys = possible_top_border_keys(icons, maps, center_search_mask)
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask, top_keys)
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
+    if top_keys:
+        top_key_text = ", ".join(f"{key}={value:.3f}" for key, value in sorted(top_keys.items()))
+    else:
+        top_key_text = "none"
+    print(f"top_border_gate: {top_key_text}", flush=True)
     print(f"candidate_count={len(candidates)} searched_candidate_count={len(searched_candidates)}", flush=True)
     if max_verbose:
         print(
@@ -1631,14 +1910,15 @@ def write_blob_debug_stack(
     maps = build_masked_observation_maps(observed, crop.mask, icons)
     t, u, d, e = maps.t, maps.u, maps.d, maps.e
     center_search_mask = build_center_search_mask(crop.mask)
-    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask)
+    top_keys = possible_top_border_keys(icons, maps, center_search_mask)
+    candidates = generate_candidates_in_mask(icons, observed, maps, center_search_mask, top_keys)
     searched_candidates = candidates[:MAX_CANDIDATES_PER_BLOB]
     detector.CANDIDATES = searched_candidates
 
     panels = [
         detector.as_panel(observed, f"Blob {blob.blob_id} Original Crop"),
         detector.mask_panel((crop.mask.astype(np.uint8) * 255), f"Blob {blob.blob_id} Foreground Mask"),
-        detector.mask_panel(t, f"T: Team-selected top evidence union (C<={COLONIAL_TOP_BLACK_DISTANCE:.0f}, W<={WARDEN_TOP_BLACK_DISTANCE:.0f})"),
+        detector.mask_panel(t, f"T: Top evidence union (normal<={WARDEN_TOP_BLACK_DISTANCE:.0f}, orange color)"),
         detector.mask_panel(u, f"U: Team-selected under-fill union (C<={COLONIAL_FILL_MATCH_DISTANCE:.0f}, W<={WARDEN_FILL_MATCH_DISTANCE:.0f})"),
         detector.mask_panel(np.clip(d / SAT, 0.0, 1.0), "D: Capped Fill Evidence"),
     ]
@@ -1699,13 +1979,14 @@ def write_blob_debug_stack(
     print(f"Wrote debug stack: {path}", flush=True)
 
 
-def init_worker(base_bgr: np.ndarray, icons: list[detector.IconTemplate], padding: int) -> None:
+def init_worker(base_bgr: np.ndarray, icons: list[detector.IconTemplate], padding: int, profiling: bool = False) -> None:
     """Initialize per-process immutable detection context."""
 
-    global WORKER_BASE_BGR, WORKER_ICONS, WORKER_PADDING
+    global WORKER_BASE_BGR, WORKER_ICONS, WORKER_PADDING, WORKER_PROFILING
     WORKER_BASE_BGR = base_bgr
     WORKER_ICONS = icons
     WORKER_PADDING = padding
+    WORKER_PROFILING = profiling
 
 
 def process_blob_worker(blob: Blob) -> dict[str, Any]:
@@ -1713,8 +1994,17 @@ def process_blob_worker(blob: Blob) -> dict[str, Any]:
 
     if WORKER_BASE_BGR is None or WORKER_ICONS is None or WORKER_PADDING is None:
         raise RuntimeError("Worker context was not initialized")
+    crop_start = time.perf_counter()
     crop = crop_blob(WORKER_BASE_BGR, blob, WORKER_PADDING)
-    return detect_blob(blob, crop, WORKER_ICONS)
+    crop_seconds = time.perf_counter() - crop_start
+    result = detect_blob(blob, crop, WORKER_ICONS, profiling=WORKER_PROFILING)
+    if WORKER_PROFILING:
+        profile = result.setdefault("profile", {})
+        profile["crop_seconds"] = rounded_seconds(crop_seconds)
+        profile["total_with_crop_seconds"] = rounded_seconds(
+            float(profile.get("total_seconds", 0.0)) + crop_seconds
+        )
+    return result
 
 
 def overlay_mask(base: np.ndarray, mask: np.ndarray, color: tuple[int, int, int], alpha: float) -> np.ndarray:
@@ -1767,6 +2057,7 @@ def draw_template_border(
     color_by_team = {
         "colonial": (0, 255, 0),
         "warden": (255, 0, 0),
+        "orange": (0, 165, 255),
     }
     color = np.array(color_by_team.get(detection.get("team"), (0, 0, 255)), dtype=np.float32)
     roi = out[y0:y1, x0:x1].astype(np.float32)
@@ -1775,47 +2066,56 @@ def draw_template_border(
 
 
 def blob_label(blob: dict[str, Any]) -> str:
-    """Build a compact blob label with detected Colonial/Warden counts."""
+    """Build a compact blob label with detected team/family counts."""
 
     if not blob["detections"]:
         return f"B{blob['blob_id']}"
 
-    green_triangles = 0
-    green_dots = 0
-    blue_triangles = 0
-    blue_dots = 0
+    counts: dict[tuple[str, str], int] = {}
     for detection in blob["detections"]:
         team = detection.get("team")
-        kind = detection.get("kind")
-        if team == "colonial" and kind == "vehicle":
-            green_triangles += 1
-        elif team == "colonial" and kind == "infantry":
-            green_dots += 1
-        elif team == "warden" and kind == "vehicle":
-            blue_triangles += 1
-        elif team == "warden" and kind == "infantry":
-            blue_dots += 1
+        family = detection.get("family") or icon_family(str(detection.get("template", "")))
+        counts[(str(team), str(family))] = counts.get((str(team), str(family)), 0) + 1
 
     parts = [f"B{blob['blob_id']}"]
-    if green_triangles:
-        parts.append(f"CV{green_triangles}")
-    if green_dots:
-        parts.append(f"C{green_dots}")
-    if blue_triangles:
-        parts.append(f"WV{blue_triangles}")
-    if blue_dots:
-        parts.append(f"W{blue_dots}")
+    label_order = [
+        ("colonial", "triangle", "CV"),
+        ("colonial", "dot", "C"),
+        ("colonial", "shield", "CS"),
+        ("colonial", "diamond", "CD"),
+        ("colonial", "medical", "CM"),
+        ("colonial", "square", "CSq"),
+        ("warden", "triangle", "WV"),
+        ("warden", "dot", "W"),
+        ("warden", "shield", "WS"),
+        ("warden", "diamond", "WD"),
+        ("warden", "medical", "WM"),
+        ("warden", "square", "WSq"),
+        ("orange", "shield", "OS"),
+        ("orange", "diamond", "OD"),
+        ("orange", "medical", "OM"),
+    ]
+    for team, family, prefix in label_order:
+        count = counts.get((team, family), 0)
+        if count:
+            parts.append(f"{prefix}{count}")
     return " ".join(parts)
 
 
 def blob_label_color(blob: dict[str, Any]) -> tuple[int, int, int]:
     """Use team color for labels when every detection belongs to one team."""
 
-    teams = {detection.get("team") for detection in blob["detections"] if detection.get("team") in {"colonial", "warden"}}
+    teams = {
+        detection.get("team")
+        for detection in blob["detections"]
+        if detection.get("team") in {"colonial", "warden", "orange"}
+    }
     if teams == {"colonial"}:
         return (0, 255, 0)
     if teams == {"warden"}:
         return (255, 0, 0)
+    if teams == {"orange"}:
+        return (0, 165, 255)
     return (0, 255, 255)
 
 
@@ -1858,6 +2158,153 @@ def write_json(path: Path, payload: dict[str, Any]) -> None:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+PROFILE_PHASE_KEYS = (
+    "crop_seconds",
+    "input_prepare_seconds",
+    "build_maps_seconds",
+    "center_mask_seconds",
+    "top_gate_seconds",
+    "candidate_generation_seconds",
+    "candidate_final_sort_seconds",
+    "beam_search_seconds",
+    "detection_output_seconds",
+    "result_setup_seconds",
+)
+
+
+def build_profiling_summary(
+    blob_results: list[dict[str, Any]],
+    icon_count: int,
+    worker_count: int,
+    detection_wall_seconds: float,
+    status_logging_seconds: float,
+    render_seconds: float,
+    write_image_seconds: float,
+) -> dict[str, Any]:
+    """Build aggregate timing and candidate-count diagnostics from per-blob profiles."""
+
+    profiles = [result.get("profile") for result in blob_results if result.get("profile")]
+    phase_totals = {key: 0.0 for key in PROFILE_PHASE_KEYS}
+    icon_totals: dict[str, dict[str, Any]] = {}
+    top_blobs: list[dict[str, Any]] = []
+    for result, profile in zip([r for r in blob_results if r.get("profile")], profiles):
+        for key in PROFILE_PHASE_KEYS:
+            phase_totals[key] += float(profile.get(key, 0.0))
+        total_seconds = float(profile.get("total_with_crop_seconds", profile.get("total_seconds", 0.0)))
+        top_phase = max(
+            PROFILE_PHASE_KEYS,
+            key=lambda phase: float(profile.get(phase, 0.0)),
+        )
+        top_blobs.append(
+            {
+                "blob_id": int(result["blob_id"]),
+                "status": result.get("status"),
+                "area": int(result.get("area", 0)),
+                "crop_pixels": int(profile.get("crop_pixels", 0)),
+                "candidate_count": int(result.get("candidate_count", 0)),
+                "searched_candidate_count": int(result.get("searched_candidate_count", 0)),
+                "detection_count": len(result.get("detections", [])),
+                "total_seconds": rounded_seconds(total_seconds),
+                "top_phase": top_phase,
+                "top_phase_seconds": rounded_seconds(float(profile.get(top_phase, 0.0))),
+                "phases": {
+                    key: rounded_seconds(float(profile.get(key, 0.0)))
+                    for key in PROFILE_PHASE_KEYS
+                    if float(profile.get(key, 0.0)) > 0.0
+                },
+            }
+        )
+        for icon_profile in profile.get("candidate_icons", []):
+            icon_name = str(icon_profile.get("icon"))
+            aggregate = icon_totals.setdefault(
+                icon_name,
+                {
+                    "icon": icon_name,
+                    "family": icon_profile.get("family"),
+                    "seconds": 0.0,
+                    "scan_seconds": 0.0,
+                    "rank_nms_seconds": 0.0,
+                    "positive_candidates": 0,
+                    "candidates_after_nms": 0,
+                    "candidates_kept": 0,
+                    "centers_checked": 0,
+                    "placements": 0,
+                    "scanned_blobs": 0,
+                    "skipped_blobs": 0,
+                },
+            )
+            aggregate["seconds"] += float(icon_profile.get("seconds", 0.0))
+            aggregate["scan_seconds"] += float(icon_profile.get("scan_seconds", 0.0))
+            aggregate["rank_nms_seconds"] += float(icon_profile.get("rank_nms_seconds", 0.0))
+            aggregate["positive_candidates"] += int(icon_profile.get("positive_candidates", 0))
+            aggregate["candidates_after_nms"] += int(icon_profile.get("candidates_after_nms", 0))
+            aggregate["candidates_kept"] += int(icon_profile.get("candidates_kept", 0))
+            aggregate["centers_checked"] += int(icon_profile.get("centers_checked", 0))
+            aggregate["placements"] += int(icon_profile.get("placements", 0))
+            if icon_profile.get("skipped"):
+                aggregate["skipped_blobs"] += 1
+            else:
+                aggregate["scanned_blobs"] += 1
+
+    for aggregate in icon_totals.values():
+        for key in ("seconds", "scan_seconds", "rank_nms_seconds"):
+            aggregate[key] = rounded_seconds(float(aggregate[key]))
+
+    top_blobs.sort(key=lambda item: float(item["total_seconds"]), reverse=True)
+    phase_totals = {
+        key: rounded_seconds(value)
+        for key, value in sorted(phase_totals.items(), key=lambda item: item[1], reverse=True)
+        if value > 0.0
+    }
+    icon_summary = sorted(icon_totals.values(), key=lambda item: float(item["seconds"]), reverse=True)
+    return {
+        "enabled": True,
+        "icon_count": icon_count,
+        "worker_count": worker_count,
+        "profiled_blob_count": len(profiles),
+        "detection_wall_seconds": rounded_seconds(detection_wall_seconds),
+        "status_logging_seconds": rounded_seconds(status_logging_seconds),
+        "render_seconds": rounded_seconds(render_seconds),
+        "write_image_seconds": rounded_seconds(write_image_seconds),
+        "phase_totals_worker_seconds": phase_totals,
+        "top_blob_offenders": top_blobs[:10],
+        "icon_candidate_generation": icon_summary,
+    }
+
+
+def print_profiling_summary(summary: dict[str, Any]) -> None:
+    """Print a compact profiling summary to the terminal/log."""
+
+    print("Profiling summary:", flush=True)
+    print(
+        f"  wall={summary['detection_wall_seconds']:.3f}s "
+        f"status_logging={summary['status_logging_seconds']:.3f}s "
+        f"render={summary['render_seconds']:.3f}s "
+        f"write_image={summary['write_image_seconds']:.3f}s",
+        flush=True,
+    )
+    print("  phase totals, summed worker seconds:", flush=True)
+    for phase, seconds in summary["phase_totals_worker_seconds"].items():
+        print(f"    {phase}: {seconds:.3f}s", flush=True)
+    print("  slowest blobs:", flush=True)
+    for item in summary["top_blob_offenders"][:10]:
+        print(
+            f"    B{item['blob_id']}: {item['total_seconds']:.3f}s "
+            f"phase={item['top_phase']}:{item['top_phase_seconds']:.3f}s "
+            f"candidates={item['candidate_count']} searched={item['searched_candidate_count']} "
+            f"detections={item['detection_count']} area={item['area']} status={item['status']}",
+            flush=True,
+        )
+    print("  candidate generation by icon:", flush=True)
+    for item in summary["icon_candidate_generation"][:12]:
+        print(
+            f"    {item['icon']}: {item['seconds']:.3f}s "
+            f"scanned_blobs={item['scanned_blobs']} skipped_blobs={item['skipped_blobs']} "
+            f"positive={item['positive_candidates']} kept={item['candidates_kept']}",
+            flush=True,
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -1951,6 +2398,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=default_workers,
         help=f"Worker processes for per-blob detection. Defaults to {default_workers}; use 1 for serial debugging.",
+    )
+    parser.add_argument(
+        "--profiling",
+        action="store_true",
+        help="Record per-blob and per-phase timing data and print a profiling summary.",
     )
     parser.add_argument(
         "--output-label",
@@ -2103,39 +2555,67 @@ def main() -> None:
 
     blob_results: list[dict[str, Any]]
     worker_count = max(1, int(args.workers))
-    if worker_count == 1 or len(blobs) <= 1:
+    scheduled_blobs = sorted(blobs, key=lambda item: item.area, reverse=True)
+    detection_start = time.perf_counter()
+    status_logging_seconds = 0.0
+    if worker_count == 1 or len(scheduled_blobs) <= 1:
         blob_results = []
-        for index, blob in enumerate(blobs, start=1):
+        for index, blob in enumerate(scheduled_blobs, start=1):
+            log_start = time.perf_counter()
             print(
-                f"Blob {blob.blob_id} ({index}/{len(blobs)}): bbox=({blob.x},{blob.y},{blob.w},{blob.h}) area={blob.area}",
+                f"Blob {blob.blob_id} ({index}/{len(scheduled_blobs)}): bbox=({blob.x},{blob.y},{blob.w},{blob.h}) area={blob.area}",
                 flush=True,
             )
+            status_logging_seconds += time.perf_counter() - log_start
+            crop_start = time.perf_counter()
             crop = crop_blob(base_bgr, blob, padding)
-            result = detect_blob(blob, crop, icons)
+            crop_seconds = time.perf_counter() - crop_start
+            result = detect_blob(blob, crop, icons, profiling=args.profiling)
+            if args.profiling:
+                profile = result.setdefault("profile", {})
+                profile["crop_seconds"] = rounded_seconds(crop_seconds)
+                profile["total_with_crop_seconds"] = rounded_seconds(
+                    float(profile.get("total_seconds", 0.0)) + crop_seconds
+                )
             blob_results.append(result)
+            log_start = time.perf_counter()
             print(f"  {result['status']}: {len(result['detections'])} detections", flush=True)
+            status_logging_seconds += time.perf_counter() - log_start
     else:
-        print(f"Processing {len(blobs)} blobs with {worker_count} workers", flush=True)
+        log_start = time.perf_counter()
+        print(f"Processing {len(scheduled_blobs)} blobs with {worker_count} workers", flush=True)
+        status_logging_seconds += time.perf_counter() - log_start
         blob_results = []
         with ProcessPoolExecutor(
             max_workers=worker_count,
             initializer=init_worker,
-            initargs=(base_bgr, icons, padding),
+            initargs=(base_bgr, icons, padding, args.profiling),
         ) as executor:
-            future_to_blob = {executor.submit(process_blob_worker, blob): blob for blob in blobs}
+            future_to_blob = {executor.submit(process_blob_worker, blob): blob for blob in scheduled_blobs}
             for completed, future in enumerate(as_completed(future_to_blob), start=1):
                 blob = future_to_blob[future]
                 result = future.result()
                 blob_results.append(result)
+                log_start = time.perf_counter()
                 print(
-                    f"Blob {blob.blob_id} ({completed}/{len(blobs)}): {result['status']}: {len(result['detections'])} detections",
+                    f"Blob {blob.blob_id} ({completed}/{len(scheduled_blobs)}): {result['status']}: {len(result['detections'])} detections",
                     flush=True,
                 )
-        blob_results.sort(key=lambda item: int(item["blob_id"]))
+                status_logging_seconds += time.perf_counter() - log_start
+    blob_results.sort(key=lambda item: int(item["blob_id"]))
+    detection_wall_seconds = time.perf_counter() - detection_start
 
     all_detections: list[dict[str, Any]] = []
     for result in blob_results:
         all_detections.extend(result["detections"])
+
+    render_start = time.perf_counter()
+    annotated = draw_annotations(base_bgr, blob_results, icons, icon_mask, hud_mask, removed_foreground_mask)
+    render_seconds = time.perf_counter() - render_start
+    output_image_path.parent.mkdir(parents=True, exist_ok=True)
+    write_image_start = time.perf_counter()
+    cv2.imwrite(str(output_image_path), annotated)
+    write_image_seconds = time.perf_counter() - write_image_start
 
     payload = {
         "input": str(input_path),
@@ -2151,11 +2631,24 @@ def main() -> None:
         "detections": all_detections,
         "blobs": blob_results,
     }
+    profiling_summary: dict[str, Any] | None = None
+    if args.profiling:
+        profiling_summary = build_profiling_summary(
+            blob_results,
+            icon_count=len(icons),
+            worker_count=worker_count,
+            detection_wall_seconds=detection_wall_seconds,
+            status_logging_seconds=status_logging_seconds,
+            render_seconds=render_seconds,
+            write_image_seconds=write_image_seconds,
+        )
+        payload["profiling"] = profiling_summary
+    write_json_start = time.perf_counter()
     write_json(output_json_path, payload)
-
-    annotated = draw_annotations(base_bgr, blob_results, icons, icon_mask, hud_mask, removed_foreground_mask)
-    output_image_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(output_image_path), annotated)
+    write_json_seconds = time.perf_counter() - write_json_start
+    if profiling_summary is not None:
+        print_profiling_summary(profiling_summary)
+        print(f"  write_json={write_json_seconds:.3f}s", flush=True)
 
     print(f"Wrote: {output_json_path}")
     print(f"Wrote: {output_image_path}")

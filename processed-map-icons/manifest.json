@@ -55,6 +55,110 @@
       "offset_y": 19.8
     },
     {
+      "label": "C-shield",
+      "name": "C-shield-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/C-shield-act.png",
+      "scaled_rgba": "C-shield-act-scaled-rgba.png",
+      "grey_scale_approximation": "C-shield-act-grey-scale-approximation.png",
+      "preview_rgba": "C-shield-act-preview.png",
+      "fill_mask": "C-shield-act-fill-mask.png",
+      "border_mask": "C-shield-act-border-mask.png",
+      "empty_mask": "C-shield-act-empty-mask.png",
+      "visible_mask": "C-shield-act-visible-mask.png",
+      "high_alpha_mask": "C-shield-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.2789825201034546,
+        0.4069567918777466,
+        0.30823656916618347
+      ],
+      "border_bgr": [
+        0.007898315787315369,
+        0.012868007645010948,
+        0.008677724748849869
+      ],
+      "edge_alpha": 0.6039215922355652,
+      "offset_x": 26.400000000000002,
+      "offset_y": 24.200000000000003
+    },
+    {
+      "label": "C-diamond",
+      "name": "C-diamond-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/C-diamond-act.png",
+      "scaled_rgba": "C-diamond-act-scaled-rgba.png",
+      "grey_scale_approximation": "C-diamond-act-grey-scale-approximation.png",
+      "preview_rgba": "C-diamond-act-preview.png",
+      "fill_mask": "C-diamond-act-fill-mask.png",
+      "border_mask": "C-diamond-act-border-mask.png",
+      "empty_mask": "C-diamond-act-empty-mask.png",
+      "visible_mask": "C-diamond-act-visible-mask.png",
+      "high_alpha_mask": "C-diamond-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.19147805869579315,
+        0.33180660009384155,
+        0.18301193416118622
+      ],
+      "border_bgr": [
+        0.012884687632322311,
+        0.02327576093375683,
+        0.012800554744899273
+      ],
+      "edge_alpha": 0.7490196228027344,
+      "offset_x": 35.2,
+      "offset_y": 34.1
+    },
+    {
+      "label": "C-medical",
+      "name": "C-Medical-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/C-Medical-act.png",
+      "scaled_rgba": "C-Medical-act-scaled-rgba.png",
+      "grey_scale_approximation": "C-Medical-act-grey-scale-approximation.png",
+      "preview_rgba": "C-Medical-act-preview.png",
+      "fill_mask": "C-Medical-act-fill-mask.png",
+      "border_mask": "C-Medical-act-border-mask.png",
+      "empty_mask": "C-Medical-act-empty-mask.png",
+      "visible_mask": "C-Medical-act-visible-mask.png",
+      "high_alpha_mask": "C-Medical-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.2618195116519928,
+        0.38085249066352844,
+        0.2890017330646515
+      ],
+      "border_bgr": [
+        0.003454848425462842,
+        0.004984828177839518,
+        0.0037733125500380993
+      ],
+      "edge_alpha": 0.6773783564567566,
+      "offset_x": 26.400000000000002,
+      "offset_y": 26.400000000000002
+    },
+    {
+      "label": "C-square",
+      "name": "C-square-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/C-square-act.png",
+      "scaled_rgba": "C-square-act-scaled-rgba.png",
+      "grey_scale_approximation": "C-square-act-grey-scale-approximation.png",
+      "preview_rgba": "C-square-act-preview.png",
+      "fill_mask": "C-square-act-fill-mask.png",
+      "border_mask": "C-square-act-border-mask.png",
+      "empty_mask": "C-square-act-empty-mask.png",
+      "visible_mask": "C-square-act-visible-mask.png",
+      "high_alpha_mask": "C-square-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.17685015499591827,
+        0.30700746178627014,
+        0.16740404069423676
+      ],
+      "border_bgr": [
+        0.011186504736542702,
+        0.020965633913874626,
+        0.010935585014522076
+      ],
+      "edge_alpha": 0.7490196228027344,
+      "offset_x": 25.3,
+      "offset_y": 25.3
+    },
+    {
       "label": "W-dot",
       "name": "W-dot-act",
       "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-dot-act.png",
@@ -105,6 +209,110 @@
       "edge_alpha": 0.7607843279838562,
       "offset_x": 23.1,
       "offset_y": 19.8
+    },
+    {
+      "label": "W-shield",
+      "name": "W-shield-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-shield-act.png",
+      "scaled_rgba": "W-shield-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-shield-act-grey-scale-approximation.png",
+      "preview_rgba": "W-shield-act-preview.png",
+      "fill_mask": "W-shield-act-fill-mask.png",
+      "border_mask": "W-shield-act-border-mask.png",
+      "empty_mask": "W-shield-act-empty-mask.png",
+      "visible_mask": "W-shield-act-visible-mask.png",
+      "high_alpha_mask": "W-shield-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.49455299973487854,
+        0.32369470596313477,
+        0.13026084005832672
+      ],
+      "border_bgr": [
+        0.014724696055054665,
+        0.009397633373737335,
+        0.0034110674168914557
+      ],
+      "edge_alpha": 0.6039215922355652,
+      "offset_x": 26.400000000000002,
+      "offset_y": 24.200000000000003
+    },
+    {
+      "label": "W-diamond",
+      "name": "W-diamond-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-diamond-act.png",
+      "scaled_rgba": "W-diamond-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-diamond-act-grey-scale-approximation.png",
+      "preview_rgba": "W-diamond-act-preview.png",
+      "fill_mask": "W-diamond-act-fill-mask.png",
+      "border_mask": "W-diamond-act-border-mask.png",
+      "empty_mask": "W-diamond-act-empty-mask.png",
+      "visible_mask": "W-diamond-act-visible-mask.png",
+      "high_alpha_mask": "W-diamond-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.4752945601940155,
+        0.24097874760627747,
+        0.0
+      ],
+      "border_bgr": [
+        0.03365161642432213,
+        0.016667969524860382,
+        0.0
+      ],
+      "edge_alpha": 0.7490196228027344,
+      "offset_x": 35.2,
+      "offset_y": 34.1
+    },
+    {
+      "label": "W-medical",
+      "name": "W-Medical-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-Medical-act.png",
+      "scaled_rgba": "W-Medical-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-Medical-act-grey-scale-approximation.png",
+      "preview_rgba": "W-Medical-act-preview.png",
+      "fill_mask": "W-Medical-act-fill-mask.png",
+      "border_mask": "W-Medical-act-border-mask.png",
+      "empty_mask": "W-Medical-act-empty-mask.png",
+      "visible_mask": "W-Medical-act-visible-mask.png",
+      "high_alpha_mask": "W-Medical-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.46244436502456665,
+        0.3018960952758789,
+        0.12156734615564346
+      ],
+      "border_bgr": [
+        0.006083531305193901,
+        0.0038808390963822603,
+        0.0015254884492605925
+      ],
+      "edge_alpha": 0.6773783564567566,
+      "offset_x": 26.400000000000002,
+      "offset_y": 26.400000000000002
+    },
+    {
+      "label": "W-square",
+      "name": "W-square-act",
+      "source": "game-assets/Content/Textures/UI/MapIcons/Intel/W-square-act.png",
+      "scaled_rgba": "W-square-act-scaled-rgba.png",
+      "grey_scale_approximation": "W-square-act-grey-scale-approximation.png",
+      "preview_rgba": "W-square-act-preview.png",
+      "fill_mask": "W-square-act-fill-mask.png",
+      "border_mask": "W-square-act-border-mask.png",
+      "empty_mask": "W-square-act-empty-mask.png",
+      "visible_mask": "W-square-act-visible-mask.png",
+      "high_alpha_mask": "W-square-act-high-alpha-mask.png",
+      "fill_bgr": [
+        0.4599774181842804,
+        0.23337268829345703,
+        0.0
+      ],
+      "border_bgr": [
+        0.027566809207201004,
+        0.013882022351026535,
+        0.0
+      ],
+      "edge_alpha": 0.7490196228027344,
+      "offset_x": 25.3,
+      "offset_y": 25.3
     }
   ]
 }

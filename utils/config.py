@@ -18,8 +18,16 @@ PROCESSED_MAP_ICON_MANIFEST = PROCESSED_MAP_ICON_ROOT / "manifest.json"
 MAP_ICON_SPECS = [
     ("C-dot", "C-dot-act.png"),
     ("C-triang", "C-triang-act.png"),
+    ("C-shield", "C-shield-act.png"),
+    ("C-diamond", "C-diamond-act.png"),
+    ("C-medical", "C-Medical-act.png"),
+    ("C-square", "C-square-act.png"),
     ("W-dot", "W-dot-act.png"),
     ("W-triang", "W-triang-act.png"),
+    ("W-shield", "W-shield-act.png"),
+    ("W-diamond", "W-diamond-act.png"),
+    ("W-medical", "W-Medical-act.png"),
+    ("W-square", "W-square-act.png"),
 ]
 
 ICON_SCALE = 1.10
