@@ -9,6 +9,7 @@ full_input/**
 game-assets/**
 processed-map-icons/*preview.png
 processed-map-icons/*rgba.png
+ML_classifier/known_icons/**
 
 # don't distribute an excessive number of seat-map .svg and .json
 extracted-seat-maps/**
@@ -18,3 +19,10 @@ extracted-seat-maps/**
 # Keep seat-map files relevant to the example R-1 Hauler
 !extracted-seat-maps/Truck/BPTruckC_R-1_Hauler.svg
 !extracted-seat-maps/Truck/BPTruckC_R-1_Hauler.json
+
+# ML classifier generated data
+ML_classifier/sample_outputs/**
+ML_classifier/model_data/**
+
+ML_classifier/calibration**
+ML_classifier/true_inputs_no_label/**
